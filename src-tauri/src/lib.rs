@@ -1,5 +1,7 @@
+mod capture;
 mod control;
 mod elevation;
+mod http;
 mod pty;
 mod shells;
 

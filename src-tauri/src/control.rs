@@ -1,21 +1,17 @@
-//! Opt-in loopback control API for background automation and UI checks.
+//! Opt-in loopback control API lifecycle for background automation and UI checks.
 //!
 //! The API is disabled unless rterminal is started with `--control` or
-//! `RTERMINAL_CONTROL=1`. It binds only to 127.0.0.1, requires a random bearer token,
-//! rejects browser origins, and writes its connection details to a per-PID discovery
-//! file under `%LOCALAPPDATA%\rterminal\control`.
-//!
-//! The API never calls SetForegroundWindow, SendInput, or moves the cursor. UI actions
-//! run in the page through a Tauri event bridge. Screenshots use PrintWindow with
-//! PW_RENDERFULLCONTENT, so the window does not need to be focused.
+//! `RTERMINAL_CONTROL=1`. This module owns state, discovery, the accept loop, and the
+//! bridge to the page. HTTP parsing/routing lives in `crate::http`; Win32 capture lives
+//! in `crate::capture`. Nothing here calls `SetForegroundWindow` or `SendInput`.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::ErrorKind;
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
@@ -24,13 +20,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
 
-pub const EVENT_REQUEST: &str = "control://request";
-
-const API_VERSION: u32 = 1;
-const ACTION_TIMEOUT: Duration = Duration::from_secs(8);
-const MAX_HEADER_BYTES: usize = 64 * 1024;
-const MAX_BODY_BYTES: usize = 256 * 1024;
-const ALLOWED_ACTIONS: &[&str] = &[
+pub(crate) const EVENT_REQUEST: &str = "control://request";
+pub(crate) const API_VERSION: u32 = 1;
+pub(crate) const MAX_HEADER_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_BODY_BYTES: usize = 256 * 1024;
+pub(crate) const ALLOWED_ACTIONS: &[&str] = &[
     "state",
     "terminal_text",
     "new_tab",
@@ -42,7 +36,9 @@ const ALLOWED_ACTIONS: &[&str] = &[
     "menu",
 ];
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+const ACTION_TIMEOUT: Duration = Duration::from_secs(8);
+
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -176,11 +172,11 @@ struct Discovery {
 
 pub struct ControlState {
     enabled: bool,
-    token: String,
-    pid: u32,
-    elevated: bool,
+    pub(crate) token: String,
+    pub(crate) pid: u32,
+    pub(crate) elevated: bool,
     version: String,
-    hwnd: Mutex<Option<isize>>,
+    pub(crate) hwnd: Mutex<Option<isize>>,
     pending: Mutex<HashMap<u64, mpsc::Sender<ControlResponse>>>,
     next_id: AtomicU64,
     server: Mutex<Option<ServerHandle>>,
@@ -188,6 +184,7 @@ pub struct ControlState {
 
 impl ControlState {
     pub fn new(enabled: bool, elevated: bool, version: &str) -> Self {
+        // 256 bits of randomness from two UUIDv4 values, encoded as hex.
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         Self {
             enabled,
@@ -254,32 +251,37 @@ impl ControlState {
         let stop_thread = stop.clone();
         let state = self.clone();
         let discovery_for_thread = discovery_path.clone();
-        let join = thread::Builder::new()
-            .name("rt-control-accept".to_string())
-            .spawn(move || {
-                loop {
-                    if stop_thread.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    match listener.accept() {
-                        Ok((stream, _addr)) => {
-                            let state = state.clone();
-                            let app = app.clone();
-                            let _ = thread::Builder::new()
-                                .name("rt-control-conn".to_string())
-                                .spawn(move || {
-                                    let _ = handle_connection(stream, &state, &app);
-                                });
-                        }
-                        Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(15));
-                        }
-                        Err(_) => thread::sleep(Duration::from_millis(25)),
-                    }
+        let discovery_for_error = discovery_path.clone();
+        let thread_name = "rt-control-accept".to_string();
+        let join = match thread::Builder::new().name(thread_name).spawn(move || {
+            loop {
+                if stop_thread.load(Ordering::SeqCst) {
+                    break;
                 }
-                let _ = fs::remove_file(&discovery_for_thread);
-            })
-            .map_err(|e| format!("Could not start the control API thread: {e}"))?;
+                match listener.accept() {
+                    Ok((stream, _addr)) => {
+                        let state = state.clone();
+                        let app = app.clone();
+                        let _ = thread::Builder::new()
+                            .name("rt-control-conn".to_string())
+                            .spawn(move || {
+                                let _ = crate::http::handle_connection(stream, &state, &app);
+                            });
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(15));
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(25)),
+                }
+            }
+            let _ = fs::remove_file(&discovery_for_thread);
+        }) {
+            Ok(join) => join,
+            Err(err) => {
+                let _ = fs::remove_file(&discovery_for_error);
+                return Err(format!("Could not start the control API thread: {err}"));
+            }
+        };
 
         *server_guard = Some(ServerHandle {
             stop,
@@ -320,7 +322,8 @@ impl ControlState {
             .map_err(|_| "The control request already timed out.".to_string())
     }
 
-    fn request_frontend(
+    /// Ask the page to run one action and wait (bounded) for its reply.
+    pub(crate) fn request_frontend(
         &self,
         app: &AppHandle,
         action: &str,
@@ -350,7 +353,7 @@ impl ControlState {
         }
     }
 
-    fn health_value(&self) -> Value {
+    pub(crate) fn health_value(&self) -> Value {
         json!({
             "ok": true,
             "app": "rterminal",
@@ -359,475 +362,6 @@ impl ControlState {
             "pid": self.pid,
             "elevated": self.elevated,
         })
-    }
-}
-
-// ---------------------------------------------------------------------------
-// HTTP handling
-// ---------------------------------------------------------------------------
-
-struct HttpRequest {
-    method: String,
-    path: String,
-    headers: HashMap<String, String>,
-    body: Vec<u8>,
-}
-
-fn header<'a>(req: &'a HttpRequest, name: &str) -> Option<&'a str> {
-    req.headers.get(name).map(|value| value.as_str())
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (left, right) in a.iter().zip(b.iter()) {
-        diff |= left ^ right;
-    }
-    diff == 0
-}
-
-/// Consume a bounded amount of an oversized body before replying. Closing a socket with
-/// unread request bytes makes Windows send a TCP reset, which hides the 413 response.
-fn drain_request_body(stream: &mut TcpStream, buffered_body: usize, content_length: usize) {
-    const MAX_DRAIN_BYTES: usize = 4 * 1024 * 1024;
-    let target = content_length.min(MAX_DRAIN_BYTES);
-    let mut remaining = target.saturating_sub(buffered_body);
-    if remaining == 0 {
-        return;
-    }
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(750)));
-    let mut temp = [0u8; 8192];
-    while remaining > 0 {
-        let want = remaining.min(temp.len());
-        match stream.read(&mut temp[..want]) {
-            Ok(0) => break,
-            Ok(n) => remaining -= n,
-            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-}
-
-fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String)> {
-    let mut buffer: Vec<u8> = Vec::with_capacity(4096);
-    let mut temp = [0u8; 4096];
-    let header_end = loop {
-        if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
-            break position;
-        }
-        if buffer.len() > MAX_HEADER_BYTES {
-            return Err((400, "Request headers are too large.".to_string()));
-        }
-        match stream.read(&mut temp) {
-            Ok(0) => {
-                return Err((
-                    400,
-                    "The client closed the connection before sending a request.".to_string(),
-                ))
-            }
-            Ok(n) => buffer.extend_from_slice(&temp[..n]),
-            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(err) => return Err((400, format!("Could not read the request: {err}"))),
-        }
-    };
-
-    let head = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
-    let mut lines = head.split("\r\n");
-    let request_line = lines
-        .next()
-        .ok_or_else(|| (400, "Missing request line.".to_string()))?;
-    let mut parts = request_line.split_whitespace();
-    let method = parts
-        .next()
-        .ok_or_else(|| (400, "Missing HTTP method.".to_string()))?
-        .to_ascii_uppercase();
-    let target = parts
-        .next()
-        .ok_or_else(|| (400, "Missing request path.".to_string()))?;
-    let path = target.split('?').next().unwrap_or(target).to_string();
-
-    let mut headers = HashMap::new();
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
-        }
-    }
-
-    let content_length = header_from_map(&headers, "content-length")
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(0);
-    if content_length > MAX_BODY_BYTES {
-        let buffered_body = buffer.len().saturating_sub(header_end + 4);
-        drain_request_body(stream, buffered_body, content_length);
-        return Err((
-            413,
-            format!("Request body is too large (limit {MAX_BODY_BYTES} bytes)."),
-        ));
-    }
-    let mut body = buffer[header_end + 4..].to_vec();
-    while body.len() < content_length {
-        match stream.read(&mut temp) {
-            Ok(0) => return Err((400, "Request body ended early.".to_string())),
-            Ok(n) => body.extend_from_slice(&temp[..n]),
-            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(err) => return Err((400, format!("Could not read the request body: {err}"))),
-        }
-    }
-    body.truncate(content_length);
-
-    Ok(HttpRequest {
-        method,
-        path,
-        headers,
-        body,
-    })
-}
-
-fn header_from_map<'a>(headers: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
-    headers.get(name).map(|value| value.as_str())
-}
-
-fn reason_phrase(status: u16) -> &'static str {
-    match status {
-        200 => "OK",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        409 => "Conflict",
-        413 => "Payload Too Large",
-        500 => "Internal Server Error",
-        503 => "Service Unavailable",
-        _ => "Response",
-    }
-}
-
-fn write_http(
-    stream: &mut TcpStream,
-    status: u16,
-    content_type: &str,
-    body: &[u8],
-) -> std::io::Result<()> {
-    let head = format!(
-        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n",
-        reason_phrase(status),
-        body.len()
-    );
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(body)?;
-    stream.flush()
-}
-
-fn write_json(stream: &mut TcpStream, status: u16, body: &Value) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec(body)
-        .unwrap_or_else(|_| b"{\"ok\":false,\"error\":\"Serialization failed.\"}".to_vec());
-    write_http(stream, status, "application/json; charset=utf-8", &bytes)
-}
-
-fn handle_connection(
-    mut stream: TcpStream,
-    state: &Arc<ControlState>,
-    app: &AppHandle,
-) -> std::io::Result<()> {
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
-
-    let request = match read_http_request(&mut stream) {
-        Ok(request) => request,
-        Err((status, message)) => {
-            let _ = write_json(
-                &mut stream,
-                status,
-                &json!({ "ok": false, "error": message }),
-            );
-            return Ok(());
-        }
-    };
-
-    // Reject browser-originated requests (CSRF/DNS rebinding) and non-loopback Host headers.
-    let host_ok = header(&request, "host")
-        .map(|host| {
-            let host = host.to_ascii_lowercase();
-            host.starts_with("127.0.0.1:")
-                || host == "127.0.0.1"
-                || host.starts_with("localhost:")
-                || host == "localhost"
-        })
-        .unwrap_or(false);
-    if !host_ok || header(&request, "origin").is_some() {
-        let _ = write_json(
-            &mut stream,
-            403,
-            &json!({ "ok": false, "error": "Forbidden." }),
-        );
-        return Ok(());
-    }
-
-    let authorized = header(&request, "authorization")
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .map(|token| constant_time_eq(token.as_bytes(), state.token.as_bytes()))
-        .unwrap_or(false);
-    if !authorized {
-        let _ = write_json(
-            &mut stream,
-            401,
-            &json!({ "ok": false, "error": "Unauthorized." }),
-        );
-        return Ok(());
-    }
-
-    match (request.method.as_str(), request.path.as_str()) {
-        ("GET", "/v1/health") => {
-            write_json(&mut stream, 200, &state.health_value())?;
-        }
-        ("GET", "/v1/state") => match state.request_frontend(app, "state", json!({})) {
-            Ok(data) => {
-                let window = capture::window_info(*lock(&state.hwnd));
-                let mut payload = match data {
-                    Value::Object(map) => Value::Object(map),
-                    other => json!({ "state": other }),
-                };
-                if let Some(object) = payload.as_object_mut() {
-                    object.insert("window".to_string(), window);
-                    object.insert(
-                        "control".to_string(),
-                        json!({
-                            "enabled": true,
-                            "apiVersion": API_VERSION,
-                            "pid": state.pid,
-                            "elevated": state.elevated,
-                            "transport": "loopback-http",
-                        }),
-                    );
-                }
-                write_json(&mut stream, 200, &json!({ "ok": true, "data": payload }))?;
-            }
-            Err(message) => {
-                write_json(&mut stream, 503, &json!({ "ok": false, "error": message }))?;
-            }
-        },
-        ("GET", "/v1/screenshot") => {
-            let hwnd = *lock(&state.hwnd);
-            match capture::capture_png(hwnd) {
-                Ok(png) => write_http(&mut stream, 200, "image/png", &png)?,
-                Err(message) => {
-                    write_json(&mut stream, 409, &json!({ "ok": false, "error": message }))?;
-                }
-            }
-        }
-        ("POST", "/v1/action") => {
-            let parsed: Value = match serde_json::from_slice(&request.body) {
-                Ok(value) => value,
-                Err(_) => {
-                    write_json(
-                        &mut stream,
-                        400,
-                        &json!({ "ok": false, "error": "The request body must be valid JSON." }),
-                    )?;
-                    return Ok(());
-                }
-            };
-            let action = match parsed.get("action").and_then(|value| value.as_str()) {
-                Some(action) => action,
-                None => {
-                    write_json(
-                        &mut stream,
-                        400,
-                        &json!({ "ok": false, "error": "Missing action." }),
-                    )?;
-                    return Ok(());
-                }
-            };
-            if !ALLOWED_ACTIONS.contains(&action) {
-                write_json(
-                    &mut stream,
-                    400,
-                    &json!({ "ok": false, "error": format!("Unknown action: {action}") }),
-                )?;
-                return Ok(());
-            }
-            let args = parsed.get("args").cloned().unwrap_or_else(|| json!({}));
-            match state.request_frontend(app, action, args) {
-                Ok(data) => {
-                    write_json(&mut stream, 200, &json!({ "ok": true, "data": data }))?;
-                }
-                Err(message) => {
-                    write_json(&mut stream, 200, &json!({ "ok": false, "error": message }))?;
-                }
-            }
-        }
-        (_, "/v1/health" | "/v1/state" | "/v1/screenshot" | "/v1/action") => {
-            write_json(
-                &mut stream,
-                405,
-                &json!({ "ok": false, "error": "Method not allowed." }),
-            )?;
-        }
-        _ => {
-            write_json(
-                &mut stream,
-                404,
-                &json!({ "ok": false, "error": "Not found." }),
-            )?;
-        }
-    }
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Offscreen window capture (no focus changes)
-// ---------------------------------------------------------------------------
-
-#[cfg(windows)]
-mod capture {
-    use super::*;
-    use std::ffi::c_void;
-    use std::mem::size_of;
-    use std::ptr;
-    use windows_sys::Win32::Foundation::{HWND, RECT};
-    use windows_sys::Win32::Graphics::Gdi::{
-        CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-        ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-    };
-    use windows_sys::Win32::Storage::Xps::PrintWindow;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, IsIconic, IsWindowVisible, IsZoomed,
-    };
-
-    // Render the full window content, including DirectComposition/WebView2 surfaces.
-    const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
-
-    pub fn window_info(hwnd_raw: Option<isize>) -> Value {
-        let Some(raw) = hwnd_raw else {
-            return Value::Null;
-        };
-        let hwnd = raw as HWND;
-        unsafe {
-            let mut rect: RECT = std::mem::zeroed();
-            if GetClientRect(hwnd, &mut rect) == 0 {
-                return Value::Null;
-            }
-            json!({
-                "width": rect.right - rect.left,
-                "height": rect.bottom - rect.top,
-                "visible": IsWindowVisible(hwnd) != 0,
-                "minimized": IsIconic(hwnd) != 0,
-                "maximized": IsZoomed(hwnd) != 0,
-            })
-        }
-    }
-
-    pub fn capture_png(hwnd_raw: Option<isize>) -> Result<Vec<u8>, String> {
-        let raw = hwnd_raw.ok_or_else(|| "The main window handle is not available.".to_string())?;
-        let hwnd = raw as HWND;
-        unsafe {
-            if IsIconic(hwnd) != 0 {
-                return Err(
-                    "The window is minimized. Restore it before taking a screenshot.".to_string(),
-                );
-            }
-            let mut rect: RECT = std::mem::zeroed();
-            if GetClientRect(hwnd, &mut rect) == 0 {
-                return Err("Could not measure the window.".to_string());
-            }
-            let width = rect.right - rect.left;
-            let height = rect.bottom - rect.top;
-            if width <= 0 || height <= 0 {
-                return Err("The window has no drawable area.".to_string());
-            }
-
-            let screen_dc = GetDC(ptr::null_mut());
-            if screen_dc.is_null() {
-                return Err("Could not access the screen device context.".to_string());
-            }
-            let mem_dc = CreateCompatibleDC(screen_dc);
-            if mem_dc.is_null() {
-                ReleaseDC(ptr::null_mut(), screen_dc);
-                return Err("Could not create a capture device context.".to_string());
-            }
-            let bitmap = CreateCompatibleBitmap(screen_dc, width, height);
-            if bitmap.is_null() {
-                DeleteDC(mem_dc);
-                ReleaseDC(ptr::null_mut(), screen_dc);
-                return Err("Could not create a capture bitmap.".to_string());
-            }
-
-            let old = SelectObject(mem_dc, bitmap);
-            let printed = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT);
-
-            let mut info: BITMAPINFO = std::mem::zeroed();
-            info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-            info.bmiHeader.biWidth = width;
-            // Negative height requests a top-down bitmap.
-            info.bmiHeader.biHeight = -height;
-            info.bmiHeader.biPlanes = 1;
-            info.bmiHeader.biBitCount = 32;
-            info.bmiHeader.biCompression = BI_RGB;
-
-            let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
-            let lines = GetDIBits(
-                mem_dc,
-                bitmap,
-                0,
-                height as u32,
-                bgra.as_mut_ptr().cast::<c_void>(),
-                &mut info,
-                DIB_RGB_COLORS,
-            );
-
-            SelectObject(mem_dc, old);
-            DeleteObject(bitmap);
-            DeleteDC(mem_dc);
-            ReleaseDC(ptr::null_mut(), screen_dc);
-
-            if printed == 0 {
-                return Err("Windows could not capture the window content.".to_string());
-            }
-            if lines == 0 {
-                return Err("Could not read the captured pixels.".to_string());
-            }
-
-            let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
-            for pixel in bgra.chunks_exact(4) {
-                rgb.push(pixel[2]);
-                rgb.push(pixel[1]);
-                rgb.push(pixel[0]);
-            }
-            encode_png(width as u32, height as u32, &rgb)
-        }
-    }
-
-    fn encode_png(width: u32, height: u32, rgb: &[u8]) -> Result<Vec<u8>, String> {
-        let mut output = Vec::new();
-        {
-            let mut encoder = png::Encoder::new(&mut output, width, height);
-            encoder.set_color(png::ColorType::Rgb);
-            encoder.set_depth(png::BitDepth::Eight);
-            let mut writer = encoder
-                .write_header()
-                .map_err(|e| format!("Could not write the PNG header: {e}"))?;
-            writer
-                .write_image_data(rgb)
-                .map_err(|e| format!("Could not encode the PNG: {e}"))?;
-        }
-        Ok(output)
-    }
-}
-
-#[cfg(not(windows))]
-mod capture {
-    use super::*;
-
-    pub fn window_info(_hwnd: Option<isize>) -> Value {
-        Value::Null
-    }
-
-    pub fn capture_png(_hwnd: Option<isize>) -> Result<Vec<u8>, String> {
-        Err("Screenshots are only available on Windows.".to_string())
     }
 }
 
@@ -898,9 +432,11 @@ mod tests {
     }
 
     #[test]
-    fn token_comparison_is_exact() {
-        assert!(constant_time_eq(b"abc", b"abc"));
-        assert!(!constant_time_eq(b"abc", b"abd"));
-        assert!(!constant_time_eq(b"abc", b"abcd"));
+    fn token_is_256_bits_of_hex() {
+        let state = ControlState::new(true, false, "0.1.0");
+        assert_eq!(state.token.len(), 64);
+        assert!(state.token.chars().all(|c| c.is_ascii_hexdigit()));
+        let other = ControlState::new(true, false, "0.1.0");
+        assert_ne!(state.token, other.token);
     }
 }
