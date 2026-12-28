@@ -1,3 +1,4 @@
+mod control;
 mod elevation;
 mod pty;
 mod shells;
@@ -21,6 +22,7 @@ struct BootstrapInfo {
     elevated: bool,
     launch_shell: Option<ShellLaunch>,
     shells: Vec<shells::ShellInfo>,
+    control_enabled: bool,
 }
 
 /// Parse elevated-launch arguments. The `--elevated` flag is only honored when Windows
@@ -60,7 +62,7 @@ fn parse_launch_request(args: &[String], actually_elevated: bool) -> Option<Shel
 }
 
 #[tauri::command]
-async fn bootstrap() -> Result<BootstrapInfo, String> {
+async fn bootstrap(state: tauri::State<'_, Arc<control::ControlState>>) -> Result<BootstrapInfo, String> {
     let elevated = elevation::is_elevated();
     let args: Vec<String> = std::env::args().collect();
     let launch_shell = parse_launch_request(&args, elevated);
@@ -72,7 +74,24 @@ async fn bootstrap() -> Result<BootstrapInfo, String> {
         elevated,
         launch_shell,
         shells: catalog,
+        control_enabled: state.enabled(),
     })
+}
+
+#[tauri::command]
+fn control_ready(app: tauri::AppHandle, state: tauri::State<'_, Arc<control::ControlState>>) -> Result<bool, String> {
+    control::start(state.inner(), app)
+}
+
+#[tauri::command]
+fn control_respond(
+    state: tauri::State<'_, Arc<control::ControlState>>,
+    request_id: String,
+    ok: bool,
+    data: Option<serde_json::Value>,
+    error: Option<String>,
+) -> Result<(), String> {
+    control::respond(state.inner(), &request_id, ok, data, error)
 }
 
 #[tauri::command]
@@ -157,11 +176,31 @@ async fn clipboard_write_text(text: String) -> Result<(), String> {
 
 pub fn run() {
     let manager = Arc::new(PtyManager::default());
+    let control_state = control::create_state(elevation::is_elevated(), env!("CARGO_PKG_VERSION"));
+    #[cfg(windows)]
+    let control_for_setup = control_state.clone();
 
     tauri::Builder::default()
         .manage(manager)
+        .manage(control_state)
+        .setup(move |_app| {
+            #[cfg(windows)]
+            {
+                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                if let Some(window) = _app.get_webview_window("main") {
+                    if let Ok(handle) = HasWindowHandle::window_handle(&window) {
+                        if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                            control_for_setup.set_hwnd(Some(win32.hwnd.get() as isize));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
+            control_ready,
+            control_respond,
             create_session,
             write_session,
             resize_session,
@@ -173,6 +212,9 @@ pub fn run() {
         ])
         .on_window_event(|window, event| {
             if let WindowEvent::Destroyed = event {
+                if let Some(state) = window.try_state::<Arc<control::ControlState>>() {
+                    control::stop(state.inner());
+                }
                 if let Some(state) = window.try_state::<Arc<PtyManager>>() {
                     state.close_all();
                 }

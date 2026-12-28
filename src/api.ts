@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export const PTY_OUTPUT_EVENT = "pty://output";
 export const PTY_EXIT_EVENT = "pty://exit";
+export const CONTROL_REQUEST_EVENT = "control://request";
 
 export interface ShellInfo {
   id: string;
@@ -22,6 +23,13 @@ export interface BootstrapInfo {
   elevated: boolean;
   launchShell: ShellLaunch | null;
   shells: ShellInfo[];
+  controlEnabled: boolean;
+}
+
+export interface ControlRequestPayload {
+  requestId: string;
+  action: string;
+  args: unknown;
 }
 
 export interface OutputPayload {
@@ -64,6 +72,15 @@ export const api = {
 
   clipboardWriteText: (text: string): Promise<void> =>
     invoke<void>("clipboard_write_text", { text }),
+
+  controlReady: (): Promise<boolean> => invoke<boolean>("control_ready"),
+
+  controlRespond: (
+    requestId: string,
+    ok: boolean,
+    data: unknown,
+    error: string | null,
+  ): Promise<void> => invoke<void>("control_respond", { requestId, ok, data, error }),
 };
 
 export function listenPtyOutput(handler: (payload: OutputPayload) => void): Promise<UnlistenFn> {
@@ -72,6 +89,10 @@ export function listenPtyOutput(handler: (payload: OutputPayload) => void): Prom
 
 export function listenPtyExit(handler: (payload: ExitPayload) => void): Promise<UnlistenFn> {
   return listen<ExitPayload>(PTY_EXIT_EVENT, (event) => handler(event.payload));
+}
+
+export function listenControlRequests(handler: (payload: ControlRequestPayload) => void): Promise<UnlistenFn> {
+  return listen<ControlRequestPayload>(CONTROL_REQUEST_EVENT, (event) => handler(event.payload));
 }
 
 /** Decode a base64 payload from the Rust batcher into raw bytes for xterm.js. */

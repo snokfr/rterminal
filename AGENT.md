@@ -15,6 +15,7 @@ Confirmed scope (from the product owner):
 - **Font:** Bundle JetBrains Mono. Fall back to Cascadia Mono, then Consolas.
 - **Look:** Electric cyan accent on near-black graphite surfaces. Amber marks administrator mode.
 - **Deliverables:** Unsigned release NSIS installer, MSI installer, and standalone Windows x64 executable.
+- **Automation API (added later at user request):** An opt-in loopback HTTP API (no MCP server) lets a local agent inspect state, read terminal text, create/select/close tabs, send input, send shortcuts, run search, use the menu, and take PNG screenshots without moving the mouse or changing the foreground window.
 
 ## 2. Implementation Plan
 
@@ -24,22 +25,25 @@ Confirmed scope (from the product owner):
   - `pty.rs`: session registry, ConPTY spawn, input/resize, output batching, UTF-8 safety, child/process-tree cleanup. One session has an ID chosen by the caller, a shell spec, a PTY master/writer, a child killer, and a Windows Job Object (kill on close).
   - `shells.rs`: Windows shell discovery (PowerShell smart fallback, `cmd.exe`, WSL and distros) and command resolution. Unit-tested parsers for UTF-16 WSL output.
   - `elevation.rs`: actual token elevation check and `ShellExecuteExW("runas")` relaunch with `--elevated --shell <id> --wsl-distro <name>`. Never labels a normal process as elevated.
-  - `main.rs`: Tauri setup, bootstrap info, commands, window cleanup hook.
+  - `control.rs`: opt-in loopback HTTP control API, bearer-token auth, discovery file, request bridge to the page, and offscreen `PrintWindow` PNG screenshots.
+  - `lib.rs`: Tauri setup, bootstrap info, commands, window cleanup hook, and control-API state.
   - Output flow: reader thread → bounded-burst batcher (4 ms or 48 KiB) → base64 `pty://output` event `{ id, data }`. Exit event `pty://exit` `{ id, code }` is emitted only after buffered output is flushed.
 - **Frontend (`src/`)**
   - `main.ts`: font preload, bootstrap, app startup.
   - `app.ts`: tab model/lifecycle, global output/exit routing, title bar, shell menu, shortcuts, admin action, search bar, toasts.
   - `terminal.ts`: one xterm.js instance per tab, FitAddon + WebglAddon (DOM fallback), SearchAddon, WebLinksAddon, resize debouncing, selection/copy/paste handling.
-  - `api.ts`: typed Tauri invoke wrappers, base64 decoding, event names.
+  - `api.ts`: typed Tauri invoke wrappers, base64 decoding, event names, control bridge events.
   - `styles.css`: custom title bar, tabs, menu, search, dark theme, focus states.
+  - `terminal.ts` imports `@xterm/xterm/css/xterm.css`; without it the canvases and helper elements are unpositioned.
   - `assets/fonts/`: bundled JetBrains Mono (OFL) with license.
 - **IPC contract**
-  - `bootstrap() -> { version, elevated, launchShell, shells }`
+  - `bootstrap() -> { version, elevated, launchShell, shells, controlEnabled }`
   - `create_session(id, shellId, wslDistro, cols, rows)`
   - `write_session(id, data)`, `resize_session(id, cols, rows)`, `close_session(id)`
   - `open_external_url(url)`, `clipboard_read_text()`, `clipboard_write_text(text)`
   - `elevate_shell(shellId, wslDistro)`
-  - Events: `pty://output`, `pty://exit`
+  - `control_ready()`, `control_respond(requestId, ok, data, error)`
+  - Events: `pty://output`, `pty://exit`, `control://request`
 
 ### Milestones (one scoped commit each)
 
@@ -47,6 +51,7 @@ Confirmed scope (from the product owner):
 2. Baseline project: Vite + TypeScript frontend, Tauri v2 config, capabilities, app icon, bundled font.
 3. Rust backend: shell discovery, PTY sessions, batched output, resize/input, cleanup, elevation, clipboard, URL opening. Unit tests.
 4. Frontend shell: custom title bar, tab lifecycle, shell picker, admin action, shortcuts, xterm wiring, search, links.
+4b. Control API: opt-in loopback HTTP server, token auth, page bridge actions, offscreen screenshots, and `tools/rtctl.py` client.
 5. Fidelity and polish pass: process cleanup, event-listener cleanup, resize math, keyboard conflicts, admin clarity, CSS details, batching.
 6. Automated tests and build checks: `cargo test`, `cargo clippy`, TypeScript/Vite build, Tauri debug/release builds, NSIS/MSI bundles. Manual Windows checklist.
 7. Final review and report.
@@ -63,7 +68,9 @@ Confirmed scope (from the product owner):
 - Last tab closed → window closes → backend kills all sessions. Window destroyed path also closes all sessions.
 - `wsl.exe -l -q` output is UTF-16LE on Windows; failures and missing distros are non-fatal.
 - WSL entry can start even when there is no usable distro; the tab stays open showing the process error instead of vanishing.
-- WebGL context loss falls back to the DOM renderer without losing the session.
+- WebGL context loss falls back to the DOM renderer, refreshes, and keeps the session.
+- Control API is off unless `--control` or `RTERMINAL_CONTROL=1` is set. It never enables itself through `--elevated` UAC relaunch from an inherited environment variable.
+- Control API screenshots and actions never call `SetForegroundWindow` or `SendInput`. Closing the last tab through the API delays window close briefly so the HTTP response can finish.
 - Search bar shortcuts must not send characters to the shell.
 - New-tab `+` uses the last picked shell in that window; shell switch is explicit through the menu.
 
@@ -73,6 +80,21 @@ Confirmed scope (from the product owner):
 - Frontend checks: `tsc --noEmit`, `vite build`.
 - Tauri checks: debug build, release build, NSIS + MSI artifacts present.
 - Manual Windows checklist: launch normal window, run each shell, multiple tabs, resize, heavy output (`1..200000 | % { $_ }`), unicode, `Ctrl+Shift+W`, UAC admin launch (cancel and approve), admin window badge and selected shell, copy/paste, search, links, last-tab close cleanup in Task Manager.
+- Control API checks: 401 without/bad token, 403 with an Origin header, state/terminal_text reflect shell output, offscreen screenshot updates while another window is foreground, every action works, `/v1/health` responds, discovery file is removed on close, API is absent without `--control`.
+
+## 2b. Control API (opt-in, no MCP server)
+
+- **Enable:** `rterminal.exe --control` or environment variable `RTERMINAL_CONTROL=1`. `--control` is explicit and is the only way to enable the API on an elevated instance. `--elevated` relaunches ignore an inherited `RTERMINAL_CONTROL` unless `--control` is also passed.
+- **Discovery:** `%LOCALAPPDATA%\rterminal\control\<pid>.json` (override folder with `RTERMINAL_CONTROL_DIR`). It holds port, bearer token, pid, elevated, version, and start time. The file is removed on graceful close; stale files from dead processes are pruned at startup and ignored by the client.
+- **Security:** binds `127.0.0.1` on an ephemeral port; every request needs `Authorization: Bearer <token>`; rejects non-loopback `Host` and any `Origin` header (no browser/CSRF access); no CORS; bodies capped at 256 KiB; constant-time token compare. The API is equivalent to shell access, so keep it off unless needed.
+- **Endpoints:**
+  - `GET /v1/health` → `{ ok, app, protocol, version, pid, elevated }`
+  - `GET /v1/state` → `{ ok, data }` with frontend state plus `window` (`width`, `height`, `visible`, `minimized`, `maximized`) and `control` info.
+  - `GET /v1/screenshot` → PNG bytes. Uses `PrintWindow(hwnd, dc, PW_RENDERFULLCONTENT)` and the client rect, so no focus change or mouse movement is needed.
+  - `POST /v1/action` with `{ "action": name, "args": { ... } }` → `{ ok, data }` or `{ ok: false, error }`.
+- **Actions:** `state`, `terminal_text { tabId?, maxLines? }`, `new_tab { shellId?, wslDistro? }`, `close_tab { tabId? }`, `select_tab { tabId? | index? }`, `send_text { tabId?, text, appendNewline? }`, `shortcut { keys: ["ctrl","shift","t"] }`, `search { operation: open|close|toggle|query|next|previous, query? }`, `menu { operation: open|close|toggle|pick, shellId?, wslDistro?, action? }`. Tab indexes are 0-based. The page executes actions through the `control://request` event and replies with `control_respond`.
+- **Background rendering:** `tauri.conf.json` passes `--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling` (the first three features are Tauri's defaults, repeated because custom args replace them). This keeps the WebGL terminal painting while the window is covered, so screenshots stay current without stealing focus.
+- **Client:** `python tools/rtctl.py health`, `state`, `text [--tab ID] [--max-lines N]`, `shot [--out FILE]`, `action NAME --args '{...}'`. Add `--pid` when several instances run.
 
 ## 3. Windows ConPTY / UAC Notes
 
@@ -92,13 +114,14 @@ Confirmed scope (from the product owner):
 - Colors and spacing use CSS custom properties in `src/styles.css`.
 - All frontend-to-backend calls go through `src/api.ts`; all Tauri event names are constants there.
 - Backend errors are plain, user-readable strings. Commands validate IDs, dimensions, and URLs.
-- No secrets, no telemetry, no network calls at runtime except user-clicked links.
+- No secrets, no telemetry, no outbound network calls at runtime. The only network surface is the opt-in loopback control API plus user-clicked links.
 - Commit style: imperative summary, one logical change per commit.
 
 ## 5. Key Paths
 
 - `AGENT.md` — this brief, plan, and knowledge base.
-- `src-tauri/src/main.rs` — Tauri setup and commands.
+- `src-tauri/src/lib.rs` — Tauri setup, commands, window cleanup, control state wiring.
+- `src-tauri/src/control.rs` — loopback control API, auth, discovery, offscreen screenshot.
 - `src-tauri/src/pty.rs` — PTY session manager and output batching.
 - `src-tauri/src/shells.rs` — shell catalog and launch args.
 - `src-tauri/src/elevation.rs` — UAC launch and token check.
@@ -106,6 +129,7 @@ Confirmed scope (from the product owner):
 - `src-tauri/capabilities/default.json` — window/event permissions.
 - `src/app.ts`, `src/terminal.ts`, `src/api.ts`, `src/styles.css` — frontend.
 - `src/assets/fonts/` — bundled JetBrains Mono and license.
+- `tools/rtctl.py` — standard-library client for the control API.
 
 ## 6. Progress Log
 
@@ -114,8 +138,11 @@ Confirmed scope (from the product owner):
 - [x] Baseline project scaffold: Vite 8 + TypeScript 5.9 + Tauri 2.13, icons, bundled JetBrains Mono, custom frameless window config. `npm run build` passes.
 - [x] Rust backend: shells, PTY manager, batched output, Job Object cleanup, elevation, clipboard, URL opening. 22 unit tests pass.
 - [x] Frontend shell: custom title bar, tabs, shell picker, admin action, xterm.js (Fit/WebGL/Search/Web Links), shortcuts, search bar, toasts. TypeScript and Vite build pass.
+- [x] Fixed terminal rendering: imported `@xterm/xterm/css/xterm.css`, fixed title bar icon markup, enabled proposed API for search decorations, and kept WebView2 painting while covered.
+- [x] Control API (loopback HTTP, opt-in) with offscreen screenshots and `tools/rtctl.py`. Verified state, input, tabs, shortcuts, menu, search, screenshots, auth (401/403), disabled-by-default, and last-tab clean close. 26 Rust unit tests pass; TypeScript/Vite build passes.
+- [ ] Live checks: non-elevated (standard user) UI, UAC admin relaunch, clipboard copy/paste, physical window resize.
 - [ ] Fidelity + polish.
-- [ ] Tests + builds.
+- [ ] Release builds: NSIS, MSI, standalone exe.
 
 ## 7. Troubleshooting Lessons
 
@@ -123,5 +150,9 @@ Confirmed scope (from the product owner):
 - In `windows-sys` 0.61, `OpenProcessToken` is in `Win32::System::Threading`, not `Win32::Security`.
 - `cargo test ... | tail` hides the cargo exit code in bash. Capture `PIPESTATUS` or redirect to a log and read `$?`.
 - xterm.js `FitAddon` subtracts padding from the `.xterm` element, not from its parent. Put terminal padding on `.xterm` so proposed rows and columns stay exact.
-- `SearchAddon` result indexes are 0-based; `onDidChangeResults` fires only when decorations are requested.
+- xterm.js 6 does not inject its base stylesheet. Import `@xterm/xterm/css/xterm.css`. Without it, WebGL text was invisible and helper/measure elements showed up as stray repeated letters at the top-left.
+- `SearchAddon` result indexes are 0-based; `onDidChangeResults` fires only when decorations are requested. Decorations also require `allowProposedApi: true`; otherwise search throws "You must set the allowProposedApi option to true".
+- `PrintWindow` lives in `windows_sys::Win32::Storage::Xps` in windows-sys 0.61 (feature `Win32_Storage_Xps`), not in WindowsAndMessaging or Gdi.
 - The output batcher must return as soon as its deadline passes. Otherwise a continuous burst can keep growing local batches and delay every emit.
+- Headless `--control` launches from a shell subshell die when that shell exits. Launch the app with a persistent background process; otherwise the discovery file can be left stale (now pruned on next start).
+- Windows PowerShell/PSReadLine sends `ESC[6n` (DSR) at startup; xterm handles cursor position queries, but wait until the first prompt appears before sending API input to avoid a startup race.

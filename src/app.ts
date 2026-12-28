@@ -1,6 +1,6 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { listenPtyExit, listenPtyOutput, api, decodeBase64, errorMessage } from "./api";
-import type { ExitPayload, OutputPayload, ShellInfo, ShellLaunch } from "./api";
+import { listenControlRequests, listenPtyExit, listenPtyOutput, api, decodeBase64, errorMessage } from "./api";
+import type { ControlRequestPayload, ExitPayload, OutputPayload, ShellInfo, ShellLaunch } from "./api";
 import type { ISearchResultChangeEvent } from "@xterm/addon-search";
 import { icons } from "./icons";
 import { TerminalView } from "./terminal";
@@ -48,6 +48,10 @@ interface Elements {
   menu: HTMLElement;
 }
 
+function iconHtml(className: string, svg: string): string {
+  return `<span class="${className}" aria-hidden="true">${svg}</span>`;
+}
+
 function iconSpan(className: string, svg: string): HTMLSpanElement {
   const span = document.createElement("span");
   span.className = className;
@@ -79,6 +83,8 @@ export class App {
   private menuItems: HTMLButtonElement[] = [];
   private searchOpen = false;
   private elevating = false;
+  private controlEnabled = false;
+  private readonly diagnostics: string[] = [];
 
   private readonly unlistenFns: Array<() => void> = [];
   private readonly uiUnlistenFns: Array<() => void> = [];
@@ -89,10 +95,12 @@ export class App {
   }
 
   async init(): Promise<void> {
+    this.installDiagnostics();
     const info = await api.bootstrap();
     this.version = info.version;
     this.elevated = info.elevated;
     this.shells = info.shells;
+    this.controlEnabled = info.controlEnabled;
 
     this.buildDom();
     this.bindUi();
@@ -125,6 +133,18 @@ export class App {
     if (!this.openTab(initial, false)) {
       throw new Error("The terminal view could not be created.");
     }
+
+    if (this.controlEnabled) {
+      try {
+        const unlistenControl = await listenControlRequests((payload) => {
+          void this.onControlRequest(payload);
+        });
+        this.unlistenFns.push(unlistenControl);
+        await api.controlReady();
+      } catch (error) {
+        console.warn("The control API was not started.", error);
+      }
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -143,31 +163,31 @@ export class App {
             <div class="tabs" id="tabs" role="tablist" aria-label="Terminal tabs"></div>
             <div class="new-tab-group">
               <button class="new-tab-btn" id="new-tab-btn" type="button" aria-label="New tab" title="New tab">
-                ${iconSpan("icon", icons.plus)}
+                ${iconHtml("icon", icons.plus)}
               </button>
               <button class="new-tab-btn menu-toggle" id="shell-menu-btn" type="button" aria-label="Choose shell" aria-haspopup="menu" aria-expanded="false" title="Choose shell">
-                ${iconSpan("icon icon-sm", icons.chevronDown)}
+                ${iconHtml("icon icon-sm", icons.chevronDown)}
               </button>
             </div>
           </div>
           <div class="drag-spacer" data-tauri-drag-region></div>
           <div class="titlebar-actions" id="admin-slot"></div>
           <div class="window-controls">
-            <button class="window-btn" id="win-min" type="button" aria-label="Minimize" title="Minimize">${iconSpan("icon icon-12", icons.minimize)}</button>
-            <button class="window-btn" id="win-max" type="button" aria-label="Maximize" title="Maximize">${iconSpan("icon icon-12", icons.maximize)}</button>
-            <button class="window-btn is-close" id="win-close" type="button" aria-label="Close" title="Close">${iconSpan("icon icon-12", icons.close)}</button>
+            <button class="window-btn" id="win-min" type="button" aria-label="Minimize" title="Minimize">${iconHtml("icon icon-12", icons.minimize)}</button>
+            <button class="window-btn" id="win-max" type="button" aria-label="Maximize" title="Maximize">${iconHtml("icon icon-12", icons.maximize)}</button>
+            <button class="window-btn is-close" id="win-close" type="button" aria-label="Close" title="Close">${iconHtml("icon icon-12", icons.close)}</button>
           </div>
         </header>
 
         <main class="workspace">
           <div class="terminal-stack" id="terminals"></div>
           <div class="search-bar" id="search-bar" role="search" hidden>
-            ${iconSpan("icon icon-14 search-icon", icons.search)}
+            ${iconHtml("icon icon-14 search-icon", icons.search)}
             <input class="search-input" id="search-input" type="text" placeholder="Find in terminal" aria-label="Find in terminal" autocomplete="off" autocapitalize="off" spellcheck="false" />
             <span class="search-count" id="search-count" aria-live="polite"></span>
-            <button class="search-btn" id="search-prev" type="button" aria-label="Previous match" title="Previous match (Shift+Enter)">${iconSpan("icon icon-14", icons.arrowUp)}</button>
-            <button class="search-btn" id="search-next" type="button" aria-label="Next match" title="Next match (Enter)">${iconSpan("icon icon-14", icons.arrowDown)}</button>
-            <button class="search-btn" id="search-close" type="button" aria-label="Close search" title="Close search (Esc)">${iconSpan("icon icon-14", icons.close)}</button>
+            <button class="search-btn" id="search-prev" type="button" aria-label="Previous match" title="Previous match (Shift+Enter)">${iconHtml("icon icon-14", icons.arrowUp)}</button>
+            <button class="search-btn" id="search-next" type="button" aria-label="Next match" title="Next match (Enter)">${iconHtml("icon icon-14", icons.arrowDown)}</button>
+            <button class="search-btn" id="search-close" type="button" aria-label="Close search" title="Close search (Esc)">${iconHtml("icon icon-14", icons.close)}</button>
           </div>
           <div class="toast-stack" id="toast-stack" aria-live="polite" aria-atomic="false"></div>
         </main>
@@ -1366,7 +1386,7 @@ export class App {
       return;
     }
     this.el.shell.classList.toggle("is-maximized", maximized);
-    this.el.maxBtn.innerHTML = iconSpan("icon icon-12", maximized ? icons.restore : icons.maximize).outerHTML;
+    this.el.maxBtn.innerHTML = iconHtml("icon icon-12", maximized ? icons.restore : icons.maximize);
     const label = maximized ? "Restore" : "Maximize";
     this.el.maxBtn.setAttribute("aria-label", label);
     this.el.maxBtn.title = label;
@@ -1413,6 +1433,424 @@ export class App {
     toast.remove();
   }
 
+  // ---------------------------------------------------------------------------
+  // Control API bridge (opt-in; called through the Rust loopback server)
+  // ---------------------------------------------------------------------------
+
+  private async onControlRequest(payload: ControlRequestPayload): Promise<void> {
+    try {
+      const data = await this.executeControlAction(payload.action, payload.args);
+      await api.controlRespond(payload.requestId, true, data ?? null, null);
+    } catch (error) {
+      try {
+        await api.controlRespond(payload.requestId, false, null, errorMessage(error));
+      } catch {
+        // The request may have timed out or the window may be closing.
+      }
+    }
+  }
+
+  private async executeControlAction(action: string, rawArgs: unknown): Promise<unknown> {
+    const args = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
+      ? (rawArgs as Record<string, unknown>)
+      : {};
+    switch (action) {
+      case "state":
+        return this.controlState();
+      case "terminal_text":
+        return this.controlTerminalText(args);
+      case "new_tab":
+        return this.controlNewTab(args);
+      case "close_tab":
+        return this.controlCloseTab(args);
+      case "select_tab":
+        return this.controlSelectTab(args);
+      case "send_text":
+        return this.controlSendText(args);
+      case "shortcut":
+        return this.controlShortcut(args);
+      case "search":
+        return this.controlSearch(args);
+      case "menu":
+        return this.controlMenu(args);
+      default:
+        throw new Error(`Unknown control action: ${action}`);
+    }
+  }
+
+  private controlTabArg(args: Record<string, unknown>): Tab {
+    const tabId = typeof args.tabId === "string" ? args.tabId : null;
+    const tab = tabId ? this.tabById.get(tabId) : this.activeTab();
+    if (!tab) {
+      throw new Error(tabId ? `Tab not found: ${tabId}` : "There is no active tab.");
+    }
+    return tab;
+  }
+
+  private controlSearchState(): Record<string, unknown> {
+    return {
+      open: this.searchOpen,
+      query: this.el.searchInput.value,
+      count: this.el.searchCount.textContent ?? "",
+      noResults: this.el.searchCount.classList.contains("is-no-results"),
+      activeTabId: this.activeId,
+    };
+  }
+
+  private controlMenuState(): Record<string, unknown> {
+    const items = this.menuOpen
+      ? Array.from(this.el.menu.querySelectorAll<HTMLButtonElement>(".menu-item")).map((item, index) => ({
+          index,
+          shellId: item.dataset.shellId ?? "",
+          wslDistro: item.dataset.wslDistro || null,
+          action: item.dataset.action ?? "",
+          label: item.querySelector(".menu-item-label")?.textContent ?? "",
+          detail: item.querySelector(".menu-item-detail")?.textContent ?? "",
+        }))
+      : [];
+    return { open: this.menuOpen, items };
+  }
+
+  private controlState(): Record<string, unknown> {
+    const active = this.activeTab();
+    return {
+      version: this.version,
+      elevated: this.elevated,
+      activeTabId: this.activeId,
+      lastShell: this.lastLaunch,
+      tabs: this.tabs.map((tab) => ({
+        id: tab.id,
+        title: tab.title,
+        shellId: tab.shell.id,
+        shellKind: tab.shell.kind,
+        shellLabel: tab.shell.label,
+        shellDetail: tab.shell.detail,
+        wslDistro: tab.shell.wslDistro,
+        state: tab.state,
+        exitCode: tab.exitCode,
+        active: tab.id === this.activeId,
+        cols: tab.view.cols,
+        rows: tab.view.rows,
+        sentCols: tab.sentCols,
+        sentRows: tab.sentRows,
+        hasSelection: tab.view.hasSelection(),
+      })),
+      shells: this.shells,
+      search: this.controlSearchState(),
+      menu: this.controlMenuState(),
+      toasts: Array.from(this.el.toastStack.querySelectorAll<HTMLElement>(".toast-text")).map(
+        (node) => node.textContent ?? "",
+      ),
+      selection: active?.view.getSelection() ?? "",
+      diagnostics: [...this.diagnostics],
+    };
+  }
+
+  private installDiagnostics(): void {
+    const record = (level: string, values: unknown[]): void => {
+      const text = values.map((value) => errorMessage(value)).join(" ").slice(0, 500);
+      this.diagnostics.push(`${level}: ${text}`);
+      if (this.diagnostics.length > 40) {
+        this.diagnostics.shift();
+      }
+    };
+    const originalWarn = console.warn.bind(console);
+    const originalError = console.error.bind(console);
+    console.warn = (...values: unknown[]) => {
+      record("warn", values);
+      originalWarn(...values);
+    };
+    console.error = (...values: unknown[]) => {
+      record("error", values);
+      originalError(...values);
+    };
+    window.addEventListener("error", this.onWindowError);
+    window.addEventListener("unhandledrejection", this.onUnhandledRejection);
+  }
+
+  private readonly onWindowError = (event: ErrorEvent): void => {
+    this.diagnostics.push(`window-error: ${event.message}`);
+    if (this.diagnostics.length > 40) {
+      this.diagnostics.shift();
+    }
+  };
+
+  private readonly onUnhandledRejection = (event: PromiseRejectionEvent): void => {
+    this.diagnostics.push(`unhandled-rejection: ${errorMessage(event.reason)}`);
+    if (this.diagnostics.length > 40) {
+      this.diagnostics.shift();
+    }
+  };
+
+  private controlTerminalText(args: Record<string, unknown>): Record<string, unknown> {
+    const tab = this.controlTabArg(args);
+    const buffer = tab.view.term.buffer.active;
+    const requested = typeof args.maxLines === "number" && Number.isFinite(args.maxLines) ? Math.floor(args.maxLines) : 2000;
+    const maxLines = Math.max(1, Math.min(20000, requested));
+    const total = buffer.length;
+    const allLines: string[] = [];
+    for (let i = 0; i < total; i += 1) {
+      allLines.push(buffer.getLine(i)?.translateToString(true) ?? "");
+    }
+    while (allLines.length > 0 && allLines[allLines.length - 1] === "") {
+      allLines.pop();
+    }
+    const start = Math.max(0, allLines.length - maxLines);
+    const lines = allLines.slice(start);
+    return {
+      tabId: tab.id,
+      title: tab.title,
+      state: tab.state,
+      exitCode: tab.exitCode,
+      cols: tab.view.cols,
+      rows: tab.view.rows,
+      totalLines: total,
+      startLine: start,
+      cursorX: buffer.cursorX,
+      cursorY: buffer.cursorY,
+      viewportY: buffer.viewportY,
+      baseY: buffer.baseY,
+      hasSelection: tab.view.hasSelection(),
+      selection: tab.view.getSelection(),
+      text: lines.join("\n"),
+    };
+  }
+
+  private controlNewTab(args: Record<string, unknown>): Record<string, unknown> {
+    const shellId = typeof args.shellId === "string" && args.shellId.length > 0 ? args.shellId : null;
+    const wslDistro = typeof args.wslDistro === "string" && args.wslDistro.length > 0 ? args.wslDistro : null;
+    const explicit = shellId !== null;
+    let launch: ShellLaunch | null;
+    if (shellId !== null) {
+      launch = { shellId, wslDistro };
+    } else {
+      launch = this.lastLaunch ?? this.defaultLaunch();
+    }
+    if (!launch) {
+      throw new Error("No shell is available.");
+    }
+    if (!this.shellForLaunch(launch)) {
+      throw new Error(`Shell is not available: ${launch.shellId}`);
+    }
+    if (!this.openTab(launch, explicit)) {
+      throw new Error("Could not open the tab.");
+    }
+    return { tabId: this.activeId, opened: true };
+  }
+
+  private controlCloseTab(args: Record<string, unknown>): Record<string, unknown> {
+    const tab = this.controlTabArg(args);
+    const remainingTabs = this.tabs.length - 1;
+    const id = tab.id;
+    if (remainingTabs === 0) {
+      // Let controlRespond reach the HTTP client before the window starts to close.
+      window.setTimeout(() => {
+        void this.closeTab(id);
+      }, 60);
+    } else {
+      void this.closeTab(id);
+    }
+    return { tabId: id, closed: true, remainingTabs, closingWindow: remainingTabs === 0 };
+  }
+
+  private controlSelectTab(args: Record<string, unknown>): Record<string, unknown> {
+    let tab: Tab | undefined;
+    if (typeof args.tabId === "string") {
+      tab = this.tabById.get(args.tabId);
+    } else if (typeof args.index === "number" && Number.isFinite(args.index)) {
+      const index = Math.floor(args.index);
+      if (index >= 0 && index < this.tabs.length) {
+        tab = this.tabs[index];
+      }
+    } else {
+      throw new Error("Provide tabId or index.");
+    }
+    if (!tab) {
+      throw new Error("Tab not found.");
+    }
+    this.activateTab(tab.id, false);
+    return { tabId: tab.id, activeTabId: this.activeId };
+  }
+
+  private async controlSendText(args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const tab = this.controlTabArg(args);
+    const text = typeof args.text === "string" ? args.text : "";
+    if (text.length === 0) {
+      throw new Error("text must be a non-empty string.");
+    }
+    if (tab.state === "exited") {
+      throw new Error("The shell in this tab has exited.");
+    }
+    const payload = args.appendNewline === true ? `${text}\r` : text;
+    if (tab.state === "starting") {
+      this.onTerminalData(tab, payload);
+      return { tabId: tab.id, sent: true, buffered: true, chars: payload.length };
+    }
+    await api.writeSession(tab.id, payload);
+    return { tabId: tab.id, sent: true, buffered: false, chars: payload.length };
+  }
+
+  private controlShortcut(args: Record<string, unknown>): Record<string, unknown> {
+    const rawKeys = Array.isArray(args.keys)
+      ? args.keys.filter((key): key is string => typeof key === "string" && key.length > 0)
+      : [];
+    if (rawKeys.length === 0) {
+      throw new Error("keys must be a non-empty array of key names.");
+    }
+    let ctrlKey = false;
+    let shiftKey = false;
+    let altKey = false;
+    let metaKey = false;
+    let keyName: string | null = null;
+    for (const raw of rawKeys) {
+      const token = raw.toLowerCase();
+      if (token === "ctrl" || token === "control") {
+        ctrlKey = true;
+      } else if (token === "shift") {
+        shiftKey = true;
+      } else if (token === "alt") {
+        altKey = true;
+      } else if (token === "meta" || token === "win") {
+        metaKey = true;
+      } else {
+        if (keyName !== null) {
+          throw new Error("Only one non-modifier key is allowed.");
+        }
+        keyName = raw;
+      }
+    }
+    if (keyName === null) {
+      throw new Error("keys must include a non-modifier key.");
+    }
+    const lower = keyName.toLowerCase();
+    let key: string;
+    let code: string;
+    if (lower === "tab") {
+      key = "Tab";
+      code = "Tab";
+    } else if (lower === "enter" || lower === "return") {
+      key = "Enter";
+      code = "Enter";
+    } else if (lower === "escape" || lower === "esc") {
+      key = "Escape";
+      code = "Escape";
+    } else if (lower === "space") {
+      key = " ";
+      code = "Space";
+    } else if (/^[a-z]$/.test(lower)) {
+      key = shiftKey ? lower.toUpperCase() : lower;
+      code = `Key${lower.toUpperCase()}`;
+    } else if (/^[0-9]$/.test(lower)) {
+      key = lower;
+      code = `Digit${lower}`;
+    } else {
+      key = keyName;
+      code = keyName;
+    }
+    const event = new KeyboardEvent("keydown", {
+      key,
+      code,
+      ctrlKey,
+      shiftKey,
+      altKey,
+      metaKey,
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+    });
+    window.dispatchEvent(event);
+    return {
+      dispatched: true,
+      key,
+      ctrlKey,
+      shiftKey,
+      altKey,
+      metaKey,
+      defaultPrevented: event.defaultPrevented,
+      activeTabId: this.activeId,
+      tabCount: this.tabs.length,
+    };
+  }
+
+  private controlSearch(args: Record<string, unknown>): Record<string, unknown> {
+    const operation = typeof args.operation === "string" ? args.operation : "";
+    if (!this.activeTab()) {
+      throw new Error("There is no active tab.");
+    }
+    switch (operation) {
+      case "open":
+        this.openSearch();
+        break;
+      case "close":
+        this.closeSearch(false);
+        break;
+      case "toggle":
+        this.toggleSearch();
+        break;
+      case "query": {
+        if (!this.searchOpen) {
+          this.openSearch();
+        }
+        this.el.searchInput.value = typeof args.query === "string" ? args.query : "";
+        this.runSearch();
+        break;
+      }
+      case "next":
+        if (!this.searchOpen) {
+          throw new Error("Search is not open.");
+        }
+        this.searchStep(false);
+        break;
+      case "previous":
+        if (!this.searchOpen) {
+          throw new Error("Search is not open.");
+        }
+        this.searchStep(true);
+        break;
+      default:
+        throw new Error(`Unknown search operation: ${operation}`);
+    }
+    return this.controlSearchState();
+  }
+
+  private controlMenu(args: Record<string, unknown>): Record<string, unknown> {
+    const operation = typeof args.operation === "string" ? args.operation : "";
+    switch (operation) {
+      case "open":
+        this.openMenu();
+        break;
+      case "close":
+        this.closeMenu(false);
+        break;
+      case "toggle":
+        this.toggleMenu();
+        break;
+      case "pick": {
+        if (!this.menuOpen) {
+          throw new Error("Open the menu before picking an item.");
+        }
+        const shellId = typeof args.shellId === "string" ? args.shellId : null;
+        const wslDistro = typeof args.wslDistro === "string" ? args.wslDistro : null;
+        const action = typeof args.action === "string" ? args.action : "new-tab";
+        const items = Array.from(this.el.menu.querySelectorAll<HTMLButtonElement>(".menu-item"));
+        const item = items.find(
+          (candidate) =>
+            candidate.dataset.action === action &&
+            (shellId === null || candidate.dataset.shellId === shellId) &&
+            (wslDistro === null || (candidate.dataset.wslDistro || null) === wslDistro),
+        );
+        if (!item) {
+          throw new Error("Menu item not found.");
+        }
+        item.click();
+        break;
+      }
+      default:
+        throw new Error(`Unknown menu operation: ${operation}`);
+    }
+    return this.controlMenuState();
+  }
+
   private destroy(): void {
     for (const unlisten of this.unlistenFns.splice(0)) {
       try {
@@ -1435,6 +1873,8 @@ export class App {
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     window.removeEventListener("keydown", this.onGlobalKeyDown, true);
+    window.removeEventListener("error", this.onWindowError);
+    window.removeEventListener("unhandledrejection", this.onUnhandledRejection);
     document.removeEventListener("pointerdown", this.onDocumentPointerDown, true);
     document.removeEventListener("contextmenu", this.onDocumentContextMenu);
     window.removeEventListener("beforeunload", this.onBeforeUnload);

@@ -417,10 +417,9 @@ fn start_threads(
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
     let id = session.id.clone();
 
-    let read_id = id.clone();
     let read_session = session.clone();
     thread::Builder::new()
-        .name(format!("rt-read-{}", short_id(&read_id)))
+        .name(format!("rt-read-{}", short_id(&id)))
         .spawn(move || {
             let mut buffer = [0u8; READ_CHUNK_BYTES];
             loop {
