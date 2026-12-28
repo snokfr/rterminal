@@ -113,7 +113,7 @@ Confirmed scope (from the product owner):
 - [x] Plan and initial knowledge base created. Plan approved before app code.
 - [x] Baseline project scaffold: Vite 8 + TypeScript 5.9 + Tauri 2.13, icons, bundled JetBrains Mono, custom frameless window config. `npm run build` passes.
 - [x] Rust backend: shells, PTY manager, batched output, Job Object cleanup, elevation, clipboard, URL opening. 22 unit tests pass.
-- [ ] Frontend shell.
+- [x] Frontend shell: custom title bar, tabs, shell picker, admin action, xterm.js (Fit/WebGL/Search/Web Links), shortcuts, search bar, toasts. TypeScript and Vite build pass.
 - [ ] Fidelity + polish.
 - [ ] Tests + builds.
 
