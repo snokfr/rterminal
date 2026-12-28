@@ -25,17 +25,30 @@ Confirmed scope (from the product owner):
   - `pty.rs`: session registry, ConPTY spawn, input/resize, output batching, UTF-8 safety, child/process-tree cleanup. One session has an ID chosen by the caller, a shell spec, a PTY master/writer, a child killer, and a Windows Job Object (kill on close).
   - `shells.rs`: Windows shell discovery (PowerShell smart fallback, `cmd.exe`, WSL and distros) and command resolution. Unit-tested parsers for UTF-16 WSL output.
   - `elevation.rs`: actual token elevation check and `ShellExecuteExW("runas")` relaunch with `--elevated --shell <id> --wsl-distro <name>`. Never labels a normal process as elevated.
-  - `control.rs`: opt-in loopback HTTP control API, bearer-token auth, discovery file, request bridge to the page, and offscreen `PrintWindow` PNG screenshots.
+  - `control.rs`: control API state, opt-in flags, discovery file lifecycle, accept loop, and request/response bridge to the page.
+  - `http.rs`: loopback HTTP transport, request parsing, Host/Origin and bearer-token checks, routing, and 400/401/403/404/405/409/413/503 responses.
+  - `capture.rs`: offscreen `PrintWindow` PNG capture and client-area window metrics (no focus changes).
   - `lib.rs`: Tauri setup, bootstrap info, commands, window cleanup hook, and control-API state.
   - Output flow: reader thread → bounded-burst batcher (4 ms or 48 KiB) → base64 `pty://output` event `{ id, data }`. Exit event `pty://exit` `{ id, code }` is emitted only after buffered output is flushed.
 - **Frontend (`src/`)**
   - `main.ts`: font preload, bootstrap, app startup.
-  - `app.ts`: tab model/lifecycle, global output/exit routing, title bar, shell menu, shortcuts, admin action, search bar, toasts.
-  - `terminal.ts`: one xterm.js instance per tab, FitAddon + WebglAddon (DOM fallback), SearchAddon, WebLinksAddon, resize debouncing, selection/copy/paste handling.
+  - `app.ts`: app shell and wiring (bootstrap, PTY listener registration, window chrome, elevation action, clipboard, links, toasts).
+  - `tabs.ts`: tab/session manager (tab state, terminal views, PTY output/exit routing, resize debouncing, close/switch lifecycle, tab snapshots).
+  - `tab-strip.ts`: tab strip rendering and pointer input.
+  - `menu.ts`: shell picker popup rendering, keyboard navigation, and item actions from catalog data.
+  - `search.ts`: find bar, match stepping, and result counter.
+  - `control-bridge.ts`: control request dispatch, validation, and gated diagnostics collector.
+  - `control-args.ts`: pure control argument parsing/validation.
+  - `shell-meta.ts`: catalog-driven shell lookup, launch pairs, defaults, and titles (no hardcoded fallback catalog).
+  - `shortcuts.ts`: pure shortcut routing table.
+  - `admin-slot.ts`: elevated badge vs standard-user Admin button rendering.
+  - `ui.ts`: icon helpers and text control sanitizing.
+  - `terminal.ts`: one xterm.js instance per tab, FitAddon + WebglAddon (DOM fallback), SearchAddon, WebLinksAddon, selection/copy/paste handling.
   - `api.ts`: typed Tauri invoke wrappers, base64 decoding, event names, control bridge events.
   - `styles.css`: custom title bar, tabs, menu, search, dark theme, focus states.
   - `terminal.ts` imports `@xterm/xterm/css/xterm.css`; without it the canvases and helper elements are unpositioned.
   - `assets/fonts/`: bundled JetBrains Mono (OFL) with license.
+  - Tests: `src/*.test.ts` (Vitest + jsdom), `npx vitest run` / `npm test`.
 - **IPC contract**
   - `bootstrap() -> { version, elevated, launchShell, shells, controlEnabled }`
   - `create_session(id, shellId, wslDistro, cols, rows)`
@@ -76,11 +89,13 @@ Confirmed scope (from the product owner):
 
 ### Verification
 
-- Rust unit tests: shell ID validation, shell resolution with fake PATH, WSL UTF-16 parser, UTF-8 streaming decoder, elevation arg builder, resize clamping, URL validation, output batch splitting.
-- Frontend checks: `tsc --noEmit`, `vite build`.
-- Tauri checks: debug build, release build, NSIS + MSI artifacts present.
-- Manual Windows checklist: launch normal window, run each shell, multiple tabs, resize, heavy output (`1..200000 | % { $_ }`), unicode, `Ctrl+Shift+W`, UAC admin launch (cancel and approve), admin window badge and selected shell, copy/paste, search, links, last-tab close cleanup in Task Manager.
-- Control API checks: 401 without/bad token, 403 with an Origin header, state/terminal_text reflect shell output, offscreen screenshot updates while another window is foreground, every action works, `/v1/health` responds, discovery file is removed on close, API is absent without `--control`.
+- Rust unit tests (`cargo test --lib`, 31 passing): shell ID validation, shell resolution with fake PATH, WSL UTF-16 parser, UTF-8 streaming decoder, elevation arg builder, resize clamping, URL validation, output batch splitting, control flag/env rules, token shape, HTTP Host/Origin checks, exact bearer auth, request parsing, and oversized-body 413 without TCP reset.
+- Frontend tests (`npm test`, 52 passing in 8 files): shortcut routing, shell catalog lookup/defaults, control argument validation, control bridge actions/state/errors/diagnostics (jsdom), search controller, shell menu, tab strip, and admin slot for elevated and standard users.
+- Frontend checks: `tsc --noEmit`, `vite build` (via `npm run build`).
+- Rust checks: `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`.
+- Tauri checks: debug build, release build, NSIS + MSI artifacts present; MSI administrative extract (`msiexec /a ... TARGETDIR=<temp>`) exits 0 and contains `PFiles/rterminal/rterminal.exe`.
+- Live control API checks (debug and release): health, state, terminal text, tabs, shortcuts, menu, search, offscreen screenshots while Chrome stays foreground, clipboard copy/paste, window resize via `SetWindowPos` with `SWP_NOACTIVATE`, minimized 409, oversized 413, auth 401/403, disabled by default, last-tab close with exit 0, and discovery removal.
+- Remaining manual checks that cannot run safely here: real UAC approve/cancel prompt, a live standard-user process, installer installation (not just MSI extract), and opening a link in the browser. Standard-user UI rendering is covered by tests; the app runs elevated on this machine and focus/UAC prompts must not disturb the user.
 
 ## 2b. Control API (opt-in, no MCP server)
 
@@ -122,13 +137,16 @@ Confirmed scope (from the product owner):
 
 - `AGENT.md` — this brief, plan, and knowledge base.
 - `src-tauri/src/lib.rs` — Tauri setup, commands, window cleanup, control state wiring.
-- `src-tauri/src/control.rs` — loopback control API, auth, discovery, offscreen screenshot.
+- `src-tauri/src/control.rs` — control API state, discovery, accept loop, page bridge.
+- `src-tauri/src/http.rs` — HTTP parsing, auth, routing, status codes.
+- `src-tauri/src/capture.rs` — offscreen PrintWindow PNG capture.
 - `src-tauri/src/pty.rs` — PTY session manager and output batching.
 - `src-tauri/src/shells.rs` — shell catalog and launch args.
 - `src-tauri/src/elevation.rs` — UAC launch and token check.
 - `src-tauri/tauri.conf.json` — window, bundle, and build configuration.
 - `src-tauri/capabilities/default.json` — window/event permissions.
-- `src/app.ts`, `src/terminal.ts`, `src/api.ts`, `src/styles.css` — frontend.
+- `src/app.ts`, `src/tabs.ts`, `src/tab-strip.ts`, `src/menu.ts`, `src/search.ts`, `src/control-bridge.ts`, `src/control-args.ts`, `src/shell-meta.ts`, `src/shortcuts.ts`, `src/admin-slot.ts`, `src/ui.ts`, `src/terminal.ts`, `src/api.ts`, `src/styles.css` — frontend and tests (`src/*.test.ts`).
+- `vitest.config.ts` — frontend test configuration (jsdom).
 - `src/assets/fonts/` — bundled JetBrains Mono and license.
 - `tools/rtctl.py` — standard-library client for the control API.
 
@@ -143,8 +161,11 @@ Confirmed scope (from the product owner):
 - [x] Control API (loopback HTTP, opt-in) with offscreen screenshots and `tools/rtctl.py`. Verified state, input, tabs, shortcuts, menu, search, screenshots, auth (401/403), disabled-by-default, and last-tab clean close. 26 Rust unit tests pass; TypeScript/Vite build passes.
 - [x] Release build (`npx tauri build`): `src-tauri/target/release/rterminal.exe`, `src-tauri/target/release/bundle/nsis/rterminal_0.1.0_x64-setup.exe`, `src-tauri/target/release/bundle/msi/rterminal_0.1.0_x64_en-US.msi`. Release exe smoke-tested through the control API (PowerShell I/O, offscreen PNG, WSL-missing tab, last-tab close with exit code 0, discovery file removed).
 - [x] Final audit performed once. Fixed findings: minimized screenshot returns 409 instead of a tiny PNG; oversized bodies are drained and return 413 JSON; diagnostics console wrapper only installs when `--control` is active; exited PTY sessions are pruned from the manager after the exit event so ConPTY handles are released.
-- [ ] Live checks that this machine cannot provide: standard-user (non-elevated) UI and Admin button, real UAC approve/cancel, clipboard copy/paste, physical window resize, installer run, link click. The app runs elevated here and focus changes are not allowed.
-- [ ] Deferred refactors (not bugs): split `src/app.ts` and `src-tauri/src/control.rs` into smaller modules, add frontend Vitest tests, derive frontend shell fallbacks from bootstrap metadata.
+- [x] Audit gap pass: split `src/app.ts` (1901 lines) into app shell + `tabs.ts`, `tab-strip.ts`, `menu.ts`, `search.ts`, `control-bridge.ts`, `control-args.ts`, `shell-meta.ts`, `shortcuts.ts`, `admin-slot.ts`, and `ui.ts`; split `src-tauri/src/control.rs` into `control.rs`, `http.rs`, and `capture.rs`; removed hardcoded frontend shell fallbacks; removed unused `Tab.host`.
+- [x] Frontend test suite added: Vitest + jsdom, 52 tests in 8 files (`npm test`). Rust tests grown to 31.
+- [x] Live verification added: clipboard copy/paste (`Ctrl+Shift+C`, plain `Ctrl+C` only with selection, `Ctrl+Shift+V`), physical resize via `SetWindowPos` with `SWP_NOACTIVATE` (cols/rows and sent sizes follow), MSI administrative extract exits 0 with `PFiles/rterminal/rterminal.exe`.
+- [x] Final rebuilt release bundles: `src-tauri/target/release/rterminal.exe`, `src-tauri/target/release/bundle/nsis/rterminal_0.1.0_x64-setup.exe`, `src-tauri/target/release/bundle/msi/rterminal_0.1.0_x64_en-US.msi`. (Release payload re-extract and launch verified after rebuild.)
+- [ ] Remaining manual checks: real UAC approve/cancel prompt, live standard-user process (Admin button/DOM and non-elevated menu are covered by tests), full installer install, and opening a link in the browser. This machine runs elevated, tool policy blocks privilege wrappers such as `runas`, and UAC/focus prompts must not disturb the user.
 
 ## 7. Troubleshooting Lessons
 
