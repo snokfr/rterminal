@@ -1,3 +1,4 @@
+import "@xterm/xterm/css/xterm.css";
 import { Terminal, type IDisposable, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import {
@@ -83,7 +84,8 @@ export class TerminalView {
     this.callbacks = callbacks;
 
     this.term = new Terminal({
-      allowProposedApi: false,
+      // SearchAddon decorations (highlight + match counts) use the proposed decoration API.
+      allowProposedApi: true,
       allowTransparency: false,
       altClickMovesCursor: true,
       cursorBlink: true,
@@ -151,6 +153,10 @@ export class TerminalView {
           addon.dispose();
         } catch {
           // The addon may already be disposed by the terminal.
+        }
+        // Ask the fallback renderer to repaint; a context loss can leave it blank.
+        if (!this.disposed) {
+          this.term.refresh(0, this.term.rows - 1);
         }
       });
       this.term.loadAddon(addon);
