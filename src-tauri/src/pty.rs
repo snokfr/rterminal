@@ -39,13 +39,17 @@ struct ExitPayload {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 pub fn is_valid_session_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
-        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// Clamp valid sizes; a zero column or row count is rejected.
@@ -53,7 +57,10 @@ pub fn normalize_size(cols: u16, rows: u16) -> Option<(u16, u16)> {
     if cols == 0 || rows == 0 {
         return None;
     }
-    Some((cols.clamp(MIN_COLS, MAX_COLS), rows.clamp(MIN_ROWS, MAX_ROWS)))
+    Some((
+        cols.clamp(MIN_COLS, MAX_COLS),
+        rows.clamp(MIN_ROWS, MAX_ROWS),
+    ))
 }
 
 /// Collect a burst of output into batches capped at `max_bytes` with at most `delay` wait.
@@ -61,7 +68,12 @@ pub fn normalize_size(cols: u16, rows: u16) -> Option<(u16, u16)> {
 /// The first chunk is already available when this is called. More ready chunks are pulled
 /// until the byte cap is reached or the short deadline expires. Remaining bytes that do
 /// not fit are returned in later batches, in order.
-pub fn take_batch(rx: &mpsc::Receiver<Vec<u8>>, first: Vec<u8>, delay: Duration, max_bytes: usize) -> Vec<Vec<u8>> {
+pub fn take_batch(
+    rx: &mpsc::Receiver<Vec<u8>>,
+    first: Vec<u8>,
+    delay: Duration,
+    max_bytes: usize,
+) -> Vec<Vec<u8>> {
     let max_bytes = max_bytes.max(1);
     let mut batches: Vec<Vec<u8>> = Vec::new();
     let mut pending: Vec<u8> = first;
@@ -112,7 +124,9 @@ mod win_job {
         SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
 
     /// Owns a Job Object configured to kill all assigned processes when the handle closes.
     pub struct JobHandle(HANDLE);
@@ -200,7 +214,9 @@ impl PtySession {
             return Err("This session has ended.".to_string());
         }
         let mut guard = lock(&self.writer);
-        let writer = guard.as_mut().ok_or_else(|| "This session has ended.".to_string())?;
+        let writer = guard
+            .as_mut()
+            .ok_or_else(|| "This session has ended.".to_string())?;
         writer
             .write_all(data)
             .map_err(|e| format!("Could not write to the shell: {e}"))
@@ -211,9 +227,16 @@ impl PtySession {
             return Err("This session has ended.".to_string());
         }
         let guard = lock(&self.master);
-        let master = guard.as_ref().ok_or_else(|| "This session has ended.".to_string())?;
+        let master = guard
+            .as_ref()
+            .ok_or_else(|| "This session has ended.".to_string())?;
         master
-            .resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
+            .resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
             .map_err(|e| format!("Could not resize the terminal: {e}"))
     }
 
@@ -288,7 +311,8 @@ impl PtyManager {
         if !is_valid_session_id(&id) {
             return Err("Invalid session id.".to_string());
         }
-        let (cols, rows) = normalize_size(cols, rows).ok_or_else(|| "Invalid terminal size.".to_string())?;
+        let (cols, rows) =
+            normalize_size(cols, rows).ok_or_else(|| "Invalid terminal size.".to_string())?;
         if lock(&self.sessions).contains_key(&id) {
             return Err("A session with this id already exists.".to_string());
         }
@@ -297,7 +321,12 @@ impl PtyManager {
 
         let pty_system = native_pty_system();
         let pair = pty_system
-            .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
+            .openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
             .map_err(|e| format!("Could not create a pseudo terminal: {e}"))?;
 
         let mut command = CommandBuilder::new(&launch.program);
@@ -376,7 +405,8 @@ impl PtyManager {
     }
 
     pub fn resize(&self, id: &str, cols: u16, rows: u16) -> Result<(), String> {
-        let (cols, rows) = normalize_size(cols, rows).ok_or_else(|| "Invalid terminal size.".to_string())?;
+        let (cols, rows) =
+            normalize_size(cols, rows).ok_or_else(|| "Invalid terminal size.".to_string())?;
         let session = self.get(id)?;
         session.resize(cols, rows)
     }
@@ -446,25 +476,30 @@ fn start_threads(
     thread::Builder::new()
         .name(format!("rt-emit-{}", short_id(&emit_id)))
         .spawn(move || {
-            loop {
-                let first = match rx.recv() {
-                    Ok(chunk) => chunk,
-                    Err(_) => break,
-                };
+            while let Ok(first) = rx.recv() {
                 for batch in take_batch(&rx, first, BATCH_DELAY, BATCH_MAX_BYTES) {
                     if batch.is_empty() {
                         continue;
                     }
                     let _ = emit_app.emit(
                         EVENT_OUTPUT,
-                        OutputPayload { id: emit_id.clone(), data: STANDARD.encode(&batch) },
+                        OutputPayload {
+                            id: emit_id.clone(),
+                            data: STANDARD.encode(&batch),
+                        },
                     );
                 }
             }
             // The reader has finished. Let the waiter record the exit status so the
             // exit event is always delivered after the final output batch.
             let code = emit_session.wait_for_exit();
-            let _ = emit_app.emit(EVENT_EXIT, ExitPayload { id: emit_id.clone(), code });
+            let _ = emit_app.emit(
+                EVENT_EXIT,
+                ExitPayload {
+                    id: emit_id.clone(),
+                    code,
+                },
+            );
         })
         .map_err(|e| format!("Could not start the terminal output stream: {e}"))?;
 
@@ -484,7 +519,13 @@ fn start_threads(
 }
 
 fn short_id(id: &str) -> String {
-    id.chars().rev().take(8).collect::<String>().chars().rev().collect()
+    id.chars()
+        .rev()
+        .take(8)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect()
 }
 
 #[cfg(test)]
@@ -493,7 +534,9 @@ mod tests {
 
     #[test]
     fn session_ids_are_strict() {
-        assert!(is_valid_session_id("tab-550e8400-e29b-41d4-a716-446655440000"));
+        assert!(is_valid_session_id(
+            "tab-550e8400-e29b-41d4-a716-446655440000"
+        ));
         assert!(is_valid_session_id("a_B-9"));
         assert!(!is_valid_session_id(""));
         assert!(!is_valid_session_id("has space"));
@@ -507,7 +550,10 @@ mod tests {
         assert_eq!(normalize_size(0, 24), None);
         assert_eq!(normalize_size(80, 0), None);
         assert_eq!(normalize_size(1, 1), Some((MIN_COLS, MIN_ROWS)));
-        assert_eq!(normalize_size(u16::MAX, u16::MAX), Some((MAX_COLS, MAX_ROWS)));
+        assert_eq!(
+            normalize_size(u16::MAX, u16::MAX),
+            Some((MAX_COLS, MAX_ROWS))
+        );
     }
 
     #[test]
@@ -532,7 +578,12 @@ mod tests {
     #[test]
     fn batch_returns_single_small_chunk_without_waiting_for_more() {
         let (_tx, rx) = mpsc::channel();
-        let batches = take_batch(&rx, b"hello".to_vec(), Duration::from_millis(2), BATCH_MAX_BYTES);
+        let batches = take_batch(
+            &rx,
+            b"hello".to_vec(),
+            Duration::from_millis(2),
+            BATCH_MAX_BYTES,
+        );
         assert_eq!(batches, vec![b"hello".to_vec()]);
     }
 
@@ -543,6 +594,9 @@ mod tests {
         let batches = take_batch(&rx, first.clone(), Duration::from_millis(2), 30);
         let flat: Vec<u8> = batches.iter().flatten().copied().collect();
         assert_eq!(flat, first);
-        assert_eq!(batches.iter().map(|b| b.len()).collect::<Vec<_>>(), vec![30, 30, 30, 10]);
+        assert_eq!(
+            batches.iter().map(|b| b.len()).collect::<Vec<_>>(),
+            vec![30, 30, 30, 10]
+        );
     }
 }

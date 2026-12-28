@@ -31,7 +31,9 @@ mod win {
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, HANDLE};
-    use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows_sys::Win32::UI::Shell::{
         ShellExecuteExW, ShellExecuteW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
@@ -83,7 +85,9 @@ mod win {
                 if code == ERROR_CANCELLED {
                     return Err(CANCELLED_MESSAGE.to_string());
                 }
-                return Err(format!("Windows could not open the elevated window (error {code})."));
+                return Err(format!(
+                    "Windows could not open the elevated window (error {code})."
+                ));
             }
             if !info.hProcess.is_null() {
                 CloseHandle(info.hProcess);
@@ -96,7 +100,14 @@ mod win {
         let verb = wide_null(OsStr::new("open"));
         let target = wide_null(OsStr::new(url));
         unsafe {
-            let result = ShellExecuteW(ptr::null_mut(), verb.as_ptr(), target.as_ptr(), ptr::null(), ptr::null(), SW_SHOWNORMAL);
+            let result = ShellExecuteW(
+                ptr::null_mut(),
+                verb.as_ptr(),
+                target.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                SW_SHOWNORMAL,
+            );
             // ShellExecuteW returns a value greater than 32 on success.
             if result as isize <= 32 {
                 return Err("Windows could not open the link.".to_string());
@@ -113,7 +124,8 @@ pub fn elevate_to_admin(shell_id: &str, wsl_distro: Option<&str>) -> Result<(), 
     let parameters = shells::build_elevation_param_string(shell_id, wsl_distro)?;
     // Validate that the requested shell exists before showing a UAC prompt.
     shells::resolve_launch(shell_id, wsl_distro)?;
-    let executable = std::env::current_exe().map_err(|e| format!("Could not locate the rterminal executable: {e}"))?;
+    let executable = std::env::current_exe()
+        .map_err(|e| format!("Could not locate the rterminal executable: {e}"))?;
     #[cfg(windows)]
     {
         win::shell_execute_runas(&executable, &parameters)
@@ -155,8 +167,14 @@ mod tests {
 
     #[test]
     fn accepts_http_and_https_links() {
-        assert_eq!(validate_external_url("https://example.com/docs?q=1#top").unwrap(), "https://example.com/docs?q=1#top");
-        assert_eq!(validate_external_url("  http://localhost:8080/  ").unwrap(), "http://localhost:8080/");
+        assert_eq!(
+            validate_external_url("https://example.com/docs?q=1#top").unwrap(),
+            "https://example.com/docs?q=1#top"
+        );
+        assert_eq!(
+            validate_external_url("  http://localhost:8080/  ").unwrap(),
+            "http://localhost:8080/"
+        );
     }
 
     #[test]
@@ -172,7 +190,10 @@ mod tests {
             "https://",
             "not a url",
         ] {
-            assert!(validate_external_url(bad).is_err(), "expected rejection for {bad:?}");
+            assert!(
+                validate_external_url(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
         }
     }
 }

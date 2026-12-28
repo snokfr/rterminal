@@ -84,20 +84,32 @@ pub fn parse_shell_spec(shell_id: &str, wsl_distro: Option<&str>) -> Result<Shel
             if wsl_distro.is_some() {
                 return Err("A WSL distribution cannot be used with PowerShell.".to_string());
             }
-            Ok(ShellSpec { kind: ShellKind::PowerShell, wsl_distro: None })
+            Ok(ShellSpec {
+                kind: ShellKind::PowerShell,
+                wsl_distro: None,
+            })
         }
         "cmd" => {
             if wsl_distro.is_some() {
                 return Err("A WSL distribution cannot be used with Command Prompt.".to_string());
             }
-            Ok(ShellSpec { kind: ShellKind::Cmd, wsl_distro: None })
+            Ok(ShellSpec {
+                kind: ShellKind::Cmd,
+                wsl_distro: None,
+            })
         }
         "wsl" => {
             if let Some(distro) = wsl_distro {
                 validate_distro_name(distro)?;
-                Ok(ShellSpec { kind: ShellKind::Wsl, wsl_distro: Some(distro.to_string()) })
+                Ok(ShellSpec {
+                    kind: ShellKind::Wsl,
+                    wsl_distro: Some(distro.to_string()),
+                })
             } else {
-                Ok(ShellSpec { kind: ShellKind::Wsl, wsl_distro: None })
+                Ok(ShellSpec {
+                    kind: ShellKind::Wsl,
+                    wsl_distro: None,
+                })
             }
         }
         other if other.starts_with("wsl:") => {
@@ -109,7 +121,10 @@ pub fn parse_shell_spec(shell_id: &str, wsl_distro: Option<&str>) -> Result<Shel
                     return Err("The WSL distribution does not match the shell id.".to_string());
                 }
             }
-            Ok(ShellSpec { kind: ShellKind::Wsl, wsl_distro: Some(embedded.to_string()) })
+            Ok(ShellSpec {
+                kind: ShellKind::Wsl,
+                wsl_distro: Some(embedded.to_string()),
+            })
         }
         _ => Err("Unknown shell.".to_string()),
     }
@@ -149,9 +164,15 @@ pub fn quote_windows_argument(arg: &str) -> String {
 }
 
 /// Arguments passed to the newly elevated rterminal.exe instance.
-pub fn build_elevation_args(shell_id: &str, wsl_distro: Option<&str>) -> Result<Vec<String>, String> {
+pub fn build_elevation_args(
+    shell_id: &str,
+    wsl_distro: Option<&str>,
+) -> Result<Vec<String>, String> {
     let spec = parse_shell_spec(shell_id, wsl_distro)?;
-    let mut args = vec!["--elevated".to_string(), format!("--shell={}", spec.kind.id())];
+    let mut args = vec![
+        "--elevated".to_string(),
+        format!("--shell={}", spec.kind.id()),
+    ];
     if let Some(distro) = spec.wsl_distro {
         args.push(format!("--wsl-distro={distro}"));
     }
@@ -159,9 +180,16 @@ pub fn build_elevation_args(shell_id: &str, wsl_distro: Option<&str>) -> Result<
 }
 
 /// A single `lpParameters` string for ShellExecuteExW.
-pub fn build_elevation_param_string(shell_id: &str, wsl_distro: Option<&str>) -> Result<String, String> {
+pub fn build_elevation_param_string(
+    shell_id: &str,
+    wsl_distro: Option<&str>,
+) -> Result<String, String> {
     let args = build_elevation_args(shell_id, wsl_distro)?;
-    Ok(args.iter().map(|a| quote_windows_argument(a)).collect::<Vec<_>>().join(" "))
+    Ok(args
+        .iter()
+        .map(|a| quote_windows_argument(a))
+        .collect::<Vec<_>>()
+        .join(" "))
 }
 
 pub fn find_on_path(executable: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
@@ -183,7 +211,12 @@ pub fn find_on_path(executable: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
-fn local_exe(file: &str, system_subdirs: &[&str], system_root: Option<&Path>, search_dirs: &[PathBuf]) -> Option<PathBuf> {
+fn local_exe(
+    file: &str,
+    system_subdirs: &[&str],
+    system_root: Option<&Path>,
+    search_dirs: &[PathBuf],
+) -> Option<PathBuf> {
     if let Some(root) = system_root {
         let mut candidate = root.to_path_buf();
         for part in system_subdirs {
@@ -228,7 +261,11 @@ pub fn find_wsl_with(system_root: Option<&Path>, search_dirs: &[PathBuf]) -> Opt
 
 fn path_dirs() -> Vec<PathBuf> {
     env::var_os("PATH")
-        .map(|value| env::split_paths(&value).filter(|p| !p.as_os_str().is_empty()).collect())
+        .map(|value| {
+            env::split_paths(&value)
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -271,7 +308,11 @@ pub fn decode_wsl_bytes(bytes: &[u8]) -> String {
 pub fn parse_wsl_distros(text: &str) -> Vec<String> {
     let mut distros: Vec<String> = Vec::new();
     for raw_line in text.lines() {
-        let name = raw_line.trim().trim_start_matches('\u{feff}').trim_start_matches('*').trim();
+        let name = raw_line
+            .trim()
+            .trim_start_matches('\u{feff}')
+            .trim_start_matches('*')
+            .trim();
         if name.is_empty() || name.len() > 128 {
             continue;
         }
@@ -281,7 +322,10 @@ pub fn parse_wsl_distros(text: &str) -> Vec<String> {
         if name.contains("Windows Subsystem for Linux") {
             continue;
         }
-        if distros.iter().any(|existing| existing.to_lowercase() == name.to_lowercase()) {
+        if distros
+            .iter()
+            .any(|existing| existing.to_lowercase() == name.to_lowercase())
+        {
             continue;
         }
         distros.push(name.to_string());
@@ -305,7 +349,9 @@ pub fn list_wsl_distros(program: &Path) -> Vec<String> {
             #[cfg(windows)]
             command.creation_flags(CREATE_NO_WINDOW);
             let distros = match command.output() {
-                Ok(output) if output.status.success() => parse_wsl_distros(&decode_wsl_bytes(&output.stdout)),
+                Ok(output) if output.status.success() => {
+                    parse_wsl_distros(&decode_wsl_bytes(&output.stdout))
+                }
                 _ => Vec::new(),
             };
             let _ = tx.send(distros);
@@ -317,7 +363,11 @@ pub fn list_wsl_distros(program: &Path) -> Vec<String> {
 }
 
 /// Build the shell catalog from explicit search locations. Kept pure for tests.
-pub fn build_catalog(path_dirs: &[PathBuf], system_root: Option<&Path>, wsl_distros: &[String]) -> Vec<ShellInfo> {
+pub fn build_catalog(
+    path_dirs: &[PathBuf],
+    system_root: Option<&Path>,
+    wsl_distros: &[String],
+) -> Vec<ShellInfo> {
     let mut shells = Vec::new();
 
     if let Some((_, detail)) = resolve_powershell_with(path_dirs, system_root, path_dirs) {
@@ -380,18 +430,32 @@ pub fn resolve_launch(shell_id: &str, wsl_distro: Option<&str>) -> Result<Launch
 
     match spec.kind {
         ShellKind::PowerShell => {
-            let (program, _) = resolve_powershell_with(&dirs, root.as_deref(), &dirs)
-                .ok_or_else(|| "PowerShell was not found. Install pwsh or enable Windows PowerShell.".to_string())?;
-            Ok(LaunchCommand { program, args: vec!["-NoLogo".to_string()], cwd })
+            let (program, _) =
+                resolve_powershell_with(&dirs, root.as_deref(), &dirs).ok_or_else(|| {
+                    "PowerShell was not found. Install pwsh or enable Windows PowerShell."
+                        .to_string()
+                })?;
+            Ok(LaunchCommand {
+                program,
+                args: vec!["-NoLogo".to_string()],
+                cwd,
+            })
         }
         ShellKind::Cmd => {
             let program = local_exe("cmd.exe", &["System32"], root.as_deref(), &dirs)
                 .ok_or_else(|| "Command Prompt (cmd.exe) was not found.".to_string())?;
-            Ok(LaunchCommand { program, args: Vec::new(), cwd })
+            Ok(LaunchCommand {
+                program,
+                args: Vec::new(),
+                cwd,
+            })
         }
         ShellKind::Wsl => {
-            let program = local_exe("wsl.exe", &["System32"], root.as_deref(), &dirs)
-                .ok_or_else(|| "WSL (wsl.exe) was not found. Install Windows Subsystem for Linux first.".to_string())?;
+            let program =
+                local_exe("wsl.exe", &["System32"], root.as_deref(), &dirs).ok_or_else(|| {
+                    "WSL (wsl.exe) was not found. Install Windows Subsystem for Linux first."
+                        .to_string()
+                })?;
             let mut args = Vec::new();
             if let Some(distro) = spec.wsl_distro {
                 args.push("-d".to_string());
@@ -414,7 +478,8 @@ mod tests {
     impl TempDir {
         fn new(name: &str) -> Self {
             let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
-            let path = env::temp_dir().join(format!("rterminal-test-{name}-{}-{id}", std::process::id()));
+            let path =
+                env::temp_dir().join(format!("rterminal-test-{name}-{}-{id}", std::process::id()));
             let _ = fs::remove_dir_all(&path);
             fs::create_dir_all(&path).expect("create temp dir");
             TempDir(path)
@@ -435,16 +500,31 @@ mod tests {
 
     #[test]
     fn shell_spec_parses_all_known_kinds() {
-        assert_eq!(parse_shell_spec("powershell", None).unwrap().kind, ShellKind::PowerShell);
+        assert_eq!(
+            parse_shell_spec("powershell", None).unwrap().kind,
+            ShellKind::PowerShell
+        );
         assert_eq!(parse_shell_spec("cmd", None).unwrap().kind, ShellKind::Cmd);
         assert_eq!(parse_shell_spec("wsl", None).unwrap().wsl_distro, None);
-        assert_eq!(parse_shell_spec("wsl:Ubuntu 24.04", None).unwrap().wsl_distro.as_deref(), Some("Ubuntu 24.04"));
         assert_eq!(
-            parse_shell_spec("wsl", Some("Debian")).unwrap().wsl_distro.as_deref(),
+            parse_shell_spec("wsl:Ubuntu 24.04", None)
+                .unwrap()
+                .wsl_distro
+                .as_deref(),
+            Some("Ubuntu 24.04")
+        );
+        assert_eq!(
+            parse_shell_spec("wsl", Some("Debian"))
+                .unwrap()
+                .wsl_distro
+                .as_deref(),
             Some("Debian")
         );
         assert_eq!(
-            parse_shell_spec("wsl:Ubuntu", Some("Ubuntu")).unwrap().wsl_distro.as_deref(),
+            parse_shell_spec("wsl:Ubuntu", Some("Ubuntu"))
+                .unwrap()
+                .wsl_distro
+                .as_deref(),
             Some("Ubuntu")
         );
     }
@@ -465,7 +545,10 @@ mod tests {
     fn quotes_windows_arguments_for_runas() {
         assert_eq!(quote_windows_argument("--elevated"), "--elevated");
         assert_eq!(quote_windows_argument("--shell=wsl"), "--shell=wsl");
-        assert_eq!(quote_windows_argument("--wsl-distro=Ubuntu 24.04"), "\"--wsl-distro=Ubuntu 24.04\"");
+        assert_eq!(
+            quote_windows_argument("--wsl-distro=Ubuntu 24.04"),
+            "\"--wsl-distro=Ubuntu 24.04\""
+        );
         assert_eq!(quote_windows_argument(""), "\"\"");
         assert_eq!(quote_windows_argument("a\"b"), "\"a\\\"b\"");
         assert_eq!(quote_windows_argument("C:\\My Dir\\"), "\"C:\\My Dir\\\\\"");
@@ -479,7 +562,11 @@ mod tests {
         );
         assert_eq!(
             build_elevation_args("wsl:Ubuntu", None).unwrap(),
-            vec!["--elevated".to_string(), "--shell=wsl".to_string(), "--wsl-distro=Ubuntu".to_string()]
+            vec![
+                "--elevated".to_string(),
+                "--shell=wsl".to_string(),
+                "--wsl-distro=Ubuntu".to_string()
+            ]
         );
         assert_eq!(
             build_elevation_param_string("wsl", Some("My Distro")).unwrap(),
@@ -495,7 +582,12 @@ mod tests {
         let root = temp.0.join("windows");
         touch(&path_dir.join("pwsh.exe"));
         touch(&root.join("System32/WindowsPowerShell/v1.0/powershell.exe"));
-        let (program, detail) = resolve_powershell_with(&[path_dir.clone()], Some(&root), &[path_dir]).unwrap();
+        let (program, detail) = resolve_powershell_with(
+            std::slice::from_ref(&path_dir),
+            Some(&root),
+            std::slice::from_ref(&path_dir),
+        )
+        .unwrap();
         assert_eq!(program, temp.0.join("path").join("pwsh.exe"));
         assert_eq!(detail, "pwsh.exe");
     }
@@ -507,8 +599,16 @@ mod tests {
         fs::create_dir_all(&empty_path).unwrap();
         let root = temp.0.join("windows");
         touch(&root.join("System32/WindowsPowerShell/v1.0/powershell.exe"));
-        let (program, detail) = resolve_powershell_with(&[empty_path.clone()], Some(&root), &[empty_path]).unwrap();
-        assert_eq!(program, root.join("System32/WindowsPowerShell/v1.0/powershell.exe"));
+        let (program, detail) = resolve_powershell_with(
+            std::slice::from_ref(&empty_path),
+            Some(&root),
+            std::slice::from_ref(&empty_path),
+        )
+        .unwrap();
+        assert_eq!(
+            program,
+            root.join("System32/WindowsPowerShell/v1.0/powershell.exe")
+        );
         assert_eq!(detail, "Windows PowerShell");
     }
 
@@ -526,13 +626,23 @@ mod tests {
             bytes.extend_from_slice(&unit.to_le_bytes());
         }
         let decoded = decode_wsl_bytes(&bytes);
-        assert_eq!(parse_wsl_distros(&decoded), vec!["Ubuntu-24.04".to_string(), "Debian".to_string()]);
+        assert_eq!(
+            parse_wsl_distros(&decoded),
+            vec!["Ubuntu-24.04".to_string(), "Debian".to_string()]
+        );
     }
 
     #[test]
     fn parses_plain_and_deduplicates_distros() {
         let text = "\u{feff}Ubuntu\r\n* docker-desktop \r\nubuntu\r\n\r\nDebian\r\n";
-        assert_eq!(parse_wsl_distros(text), vec!["Ubuntu".to_string(), "docker-desktop".to_string(), "Debian".to_string()]);
+        assert_eq!(
+            parse_wsl_distros(text),
+            vec![
+                "Ubuntu".to_string(),
+                "docker-desktop".to_string(),
+                "Debian".to_string()
+            ]
+        );
     }
 
     #[test]
@@ -549,7 +659,10 @@ mod tests {
             &["Ubuntu".to_string(), "Debian".to_string()],
         );
         let ids: Vec<&str> = shells.iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(ids, vec!["powershell", "cmd", "wsl", "wsl:Ubuntu", "wsl:Debian"]);
+        assert_eq!(
+            ids,
+            vec!["powershell", "cmd", "wsl", "wsl:Ubuntu", "wsl:Debian"]
+        );
         assert_eq!(shells[0].detail, "pwsh.exe");
         assert_eq!(shells[2].detail, "Default distribution");
         assert_eq!(shells[3].wsl_distro.as_deref(), Some("Ubuntu"));

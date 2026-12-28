@@ -58,11 +58,16 @@ fn parse_launch_request(args: &[String], actually_elevated: bool) -> Option<Shel
         (shells::ShellKind::Wsl, None) => "wsl".to_string(),
     };
 
-    Some(ShellLaunch { shell_id: normalized_id, wsl_distro: spec.wsl_distro })
+    Some(ShellLaunch {
+        shell_id: normalized_id,
+        wsl_distro: spec.wsl_distro,
+    })
 }
 
 #[tauri::command]
-async fn bootstrap(state: tauri::State<'_, Arc<control::ControlState>>) -> Result<BootstrapInfo, String> {
+async fn bootstrap(
+    state: tauri::State<'_, Arc<control::ControlState>>,
+) -> Result<BootstrapInfo, String> {
     let elevated = elevation::is_elevated();
     let args: Vec<String> = std::env::args().collect();
     let launch_shell = parse_launch_request(&args, elevated);
@@ -79,7 +84,10 @@ async fn bootstrap(state: tauri::State<'_, Arc<control::ControlState>>) -> Resul
 }
 
 #[tauri::command]
-fn control_ready(app: tauri::AppHandle, state: tauri::State<'_, Arc<control::ControlState>>) -> Result<bool, String> {
+fn control_ready(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<control::ControlState>>,
+) -> Result<bool, String> {
     control::start(state.inner(), app)
 }
 
@@ -113,12 +121,21 @@ async fn create_session(
 }
 
 #[tauri::command]
-fn write_session(state: tauri::State<'_, Arc<PtyManager>>, id: String, data: String) -> Result<(), String> {
+fn write_session(
+    state: tauri::State<'_, Arc<PtyManager>>,
+    id: String,
+    data: String,
+) -> Result<(), String> {
     state.write(&id, &data)
 }
 
 #[tauri::command]
-fn resize_session(state: tauri::State<'_, Arc<PtyManager>>, id: String, cols: u16, rows: u16) -> Result<(), String> {
+fn resize_session(
+    state: tauri::State<'_, Arc<PtyManager>>,
+    id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
     state.resize(&id, cols, rows)
 }
 
@@ -149,8 +166,8 @@ async fn open_external_url(url: String) -> Result<(), String> {
 #[tauri::command]
 async fn clipboard_read_text() -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(|| {
-        let mut clipboard =
-            arboard::Clipboard::new().map_err(|e| format!("Could not access the clipboard: {e}"))?;
+        let mut clipboard = arboard::Clipboard::new()
+            .map_err(|e| format!("Could not access the clipboard: {e}"))?;
         match clipboard.get_text() {
             Ok(text) => Ok(text),
             Err(arboard::Error::ContentNotAvailable) => Ok(String::new()),
@@ -164,8 +181,8 @@ async fn clipboard_read_text() -> Result<String, String> {
 #[tauri::command]
 async fn clipboard_write_text(text: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let mut clipboard =
-            arboard::Clipboard::new().map_err(|e| format!("Could not access the clipboard: {e}"))?;
+        let mut clipboard = arboard::Clipboard::new()
+            .map_err(|e| format!("Could not access the clipboard: {e}"))?;
         clipboard
             .set_text(text)
             .map_err(|e| format!("Could not copy to the clipboard: {e}"))
@@ -190,7 +207,7 @@ pub fn run() {
                 if let Some(window) = _app.get_webview_window("main") {
                     if let Ok(handle) = HasWindowHandle::window_handle(&window) {
                         if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-                            control_for_setup.set_hwnd(Some(win32.hwnd.get() as isize));
+                            control_for_setup.set_hwnd(Some(win32.hwnd.get()));
                         }
                     }
                 }
@@ -246,7 +263,12 @@ mod tests {
 
     #[test]
     fn launch_request_normalizes_selected_shells() {
-        let input = args(&["rterminal.exe", "--elevated", "--shell=wsl", "--wsl-distro=Ubuntu 24.04"]);
+        let input = args(&[
+            "rterminal.exe",
+            "--elevated",
+            "--shell=wsl",
+            "--wsl-distro=Ubuntu 24.04",
+        ]);
         let launch = parse_launch_request(&input, true).unwrap();
         assert_eq!(launch.shell_id, "wsl:Ubuntu 24.04");
         assert_eq!(launch.wsl_distro.as_deref(), Some("Ubuntu 24.04"));
@@ -254,13 +276,19 @@ mod tests {
         let input = args(&["rterminal.exe", "--elevated", "--shell=powershell"]);
         assert_eq!(
             parse_launch_request(&input, true).unwrap(),
-            ShellLaunch { shell_id: "powershell".to_string(), wsl_distro: None }
+            ShellLaunch {
+                shell_id: "powershell".to_string(),
+                wsl_distro: None
+            }
         );
 
         let input = args(&["rterminal.exe", "--elevated", "--shell=cmd"]);
         assert_eq!(
             parse_launch_request(&input, true).unwrap(),
-            ShellLaunch { shell_id: "cmd".to_string(), wsl_distro: None }
+            ShellLaunch {
+                shell_id: "cmd".to_string(),
+                wsl_distro: None
+            }
         );
     }
 
@@ -268,7 +296,12 @@ mod tests {
     fn launch_request_rejects_unknown_or_malformed_shells() {
         let input = args(&["rterminal.exe", "--elevated", "--shell=bash"]);
         assert_eq!(parse_launch_request(&input, true), None);
-        let input = args(&["rterminal.exe", "--elevated", "--shell=wsl", "--wsl-distro=bad\nname"]);
+        let input = args(&[
+            "rterminal.exe",
+            "--elevated",
+            "--shell=wsl",
+            "--wsl-distro=bad\nname",
+        ]);
         assert_eq!(parse_launch_request(&input, true), None);
     }
 }

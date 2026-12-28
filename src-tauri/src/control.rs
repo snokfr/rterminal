@@ -43,7 +43,9 @@ const ALLOWED_ACTIONS: &[&str] = &[
 ];
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// `--control` always enables the API, including for an elevated test window.
@@ -56,10 +58,13 @@ pub fn control_requested(args: &[String], inherited_env: Option<&str>) -> bool {
     if args.iter().skip(1).any(|arg| arg == "--elevated") {
         return false;
     }
-    match inherited_env.unwrap_or_default().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => true,
-        _ => false,
-    }
+    matches!(
+        inherited_env
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes" | "on"
+    )
 }
 
 pub fn control_dir() -> PathBuf {
@@ -112,7 +117,9 @@ struct DiscoveryFile {
 #[cfg(windows)]
 fn process_alive(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
@@ -146,7 +153,8 @@ fn prune_stale_discoveries(dir: &std::path::Path, own_pid: u32) {
         let Ok(discovery) = serde_json::from_str::<DiscoveryFile>(&contents) else {
             continue;
         };
-        if discovery.app == "rterminal" && discovery.pid != own_pid && !process_alive(discovery.pid) {
+        if discovery.app == "rterminal" && discovery.pid != own_pid && !process_alive(discovery.pid)
+        {
             let _ = fs::remove_file(&path);
         }
     }
@@ -218,7 +226,8 @@ impl ControlState {
             .port();
 
         let dir = control_dir();
-        fs::create_dir_all(&dir).map_err(|e| format!("Could not create the control discovery folder: {e}"))?;
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("Could not create the control discovery folder: {e}"))?;
         prune_stale_discoveries(&dir, self.pid);
         let discovery_path = dir.join(format!("{}.json", self.pid));
         let discovery = Discovery {
@@ -229,11 +238,17 @@ impl ControlState {
             port,
             token: self.token.clone(),
             elevated: self.elevated,
-            title: if self.elevated { "rterminal - Administrator".to_string() } else { "rterminal".to_string() },
+            title: if self.elevated {
+                "rterminal - Administrator".to_string()
+            } else {
+                "rterminal".to_string()
+            },
             started_at: now_ms(),
         };
-        let bytes = serde_json::to_vec_pretty(&discovery).map_err(|e| format!("Could not encode discovery: {e}"))?;
-        fs::write(&discovery_path, bytes).map_err(|e| format!("Could not write the control discovery file: {e}"))?;
+        let bytes = serde_json::to_vec_pretty(&discovery)
+            .map_err(|e| format!("Could not encode discovery: {e}"))?;
+        fs::write(&discovery_path, bytes)
+            .map_err(|e| format!("Could not write the control discovery file: {e}"))?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
@@ -266,7 +281,11 @@ impl ControlState {
             })
             .map_err(|e| format!("Could not start the control API thread: {e}"))?;
 
-        *server_guard = Some(ServerHandle { stop, discovery_path, join: Some(join) });
+        *server_guard = Some(ServerHandle {
+            stop,
+            discovery_path,
+            join: Some(join),
+        });
         Ok(())
     }
 
@@ -283,8 +302,16 @@ impl ControlState {
         }
     }
 
-    fn respond(&self, request_id: &str, ok: bool, data: Option<Value>, error: Option<String>) -> Result<(), String> {
-        let seq: u64 = request_id.parse().map_err(|_| "Invalid control request id.".to_string())?;
+    fn respond(
+        &self,
+        request_id: &str,
+        ok: bool,
+        data: Option<Value>,
+        error: Option<String>,
+    ) -> Result<(), String> {
+        let seq: u64 = request_id
+            .parse()
+            .map_err(|_| "Invalid control request id.".to_string())?;
         let sender = lock(&self.pending)
             .remove(&seq)
             .ok_or_else(|| "Unknown or expired control request.".to_string())?;
@@ -293,18 +320,29 @@ impl ControlState {
             .map_err(|_| "The control request already timed out.".to_string())
     }
 
-    fn request_frontend(&self, app: &AppHandle, action: &str, args: Value) -> Result<Value, String> {
+    fn request_frontend(
+        &self,
+        app: &AppHandle,
+        action: &str,
+        args: Value,
+    ) -> Result<Value, String> {
         let seq = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel();
         lock(&self.pending).insert(seq, tx);
-        let request = ControlRequest { request_id: seq.to_string(), action: action.to_string(), args };
+        let request = ControlRequest {
+            request_id: seq.to_string(),
+            action: action.to_string(),
+            args,
+        };
         if let Err(err) = app.emit(EVENT_REQUEST, request) {
             lock(&self.pending).remove(&seq);
             return Err(format!("Could not reach the app UI: {err}"));
         }
         match rx.recv_timeout(ACTION_TIMEOUT) {
             Ok(response) if response.ok => Ok(response.data.unwrap_or(Value::Null)),
-            Ok(response) => Err(response.error.unwrap_or_else(|| "The action failed.".to_string())),
+            Ok(response) => Err(response
+                .error
+                .unwrap_or_else(|| "The action failed.".to_string())),
             Err(_) => {
                 lock(&self.pending).remove(&seq);
                 Err("The app UI did not answer the control request.".to_string())
@@ -361,7 +399,9 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
             return Err("Request headers are too large.".to_string());
         }
         match stream.read(&mut temp) {
-            Ok(0) => return Err("The client closed the connection before sending a request.".to_string()),
+            Ok(0) => {
+                return Err("The client closed the connection before sending a request.".to_string())
+            }
             Ok(n) => buffer.extend_from_slice(&temp[..n]),
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(err) => return Err(format!("Could not read the request: {err}")),
@@ -370,10 +410,17 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
 
     let head = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
     let mut lines = head.split("\r\n");
-    let request_line = lines.next().ok_or_else(|| "Missing request line.".to_string())?;
+    let request_line = lines
+        .next()
+        .ok_or_else(|| "Missing request line.".to_string())?;
     let mut parts = request_line.split_whitespace();
-    let method = parts.next().ok_or_else(|| "Missing HTTP method.".to_string())?.to_ascii_uppercase();
-    let target = parts.next().ok_or_else(|| "Missing request path.".to_string())?;
+    let method = parts
+        .next()
+        .ok_or_else(|| "Missing HTTP method.".to_string())?
+        .to_ascii_uppercase();
+    let target = parts
+        .next()
+        .ok_or_else(|| "Missing request path.".to_string())?;
     let path = target.split('?').next().unwrap_or(target).to_string();
 
     let mut headers = HashMap::new();
@@ -400,7 +447,12 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
     }
     body.truncate(content_length);
 
-    Ok(HttpRequest { method, path, headers, body })
+    Ok(HttpRequest {
+        method,
+        path,
+        headers,
+        body,
+    })
 }
 
 fn header_from_map<'a>(headers: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
@@ -421,7 +473,12 @@ fn reason_phrase(status: u16) -> &'static str {
     }
 }
 
-fn write_http(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> std::io::Result<()> {
+fn write_http(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
     let head = format!(
         "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n",
         reason_phrase(status),
@@ -433,11 +490,16 @@ fn write_http(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u
 }
 
 fn write_json(stream: &mut TcpStream, status: u16, body: &Value) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec(body).unwrap_or_else(|_| b"{\"ok\":false,\"error\":\"Serialization failed.\"}".to_vec());
+    let bytes = serde_json::to_vec(body)
+        .unwrap_or_else(|_| b"{\"ok\":false,\"error\":\"Serialization failed.\"}".to_vec());
     write_http(stream, status, "application/json; charset=utf-8", &bytes)
 }
 
-fn handle_connection(mut stream: TcpStream, state: &Arc<ControlState>, app: &AppHandle) -> std::io::Result<()> {
+fn handle_connection(
+    mut stream: TcpStream,
+    state: &Arc<ControlState>,
+    app: &AppHandle,
+) -> std::io::Result<()> {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
@@ -454,11 +516,18 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<ControlState>, app: &App
     let host_ok = header(&request, "host")
         .map(|host| {
             let host = host.to_ascii_lowercase();
-            host.starts_with("127.0.0.1:") || host == "127.0.0.1" || host.starts_with("localhost:") || host == "localhost"
+            host.starts_with("127.0.0.1:")
+                || host == "127.0.0.1"
+                || host.starts_with("localhost:")
+                || host == "localhost"
         })
         .unwrap_or(false);
     if !host_ok || header(&request, "origin").is_some() {
-        let _ = write_json(&mut stream, 403, &json!({ "ok": false, "error": "Forbidden." }));
+        let _ = write_json(
+            &mut stream,
+            403,
+            &json!({ "ok": false, "error": "Forbidden." }),
+        );
         return Ok(());
     }
 
@@ -467,7 +536,11 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<ControlState>, app: &App
         .map(|token| constant_time_eq(token.as_bytes(), state.token.as_bytes()))
         .unwrap_or(false);
     if !authorized {
-        let _ = write_json(&mut stream, 401, &json!({ "ok": false, "error": "Unauthorized." }));
+        let _ = write_json(
+            &mut stream,
+            401,
+            &json!({ "ok": false, "error": "Unauthorized." }),
+        );
         return Ok(());
     }
 
@@ -514,19 +587,31 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<ControlState>, app: &App
             let parsed: Value = match serde_json::from_slice(&request.body) {
                 Ok(value) => value,
                 Err(_) => {
-                    write_json(&mut stream, 400, &json!({ "ok": false, "error": "The request body must be valid JSON." }))?;
+                    write_json(
+                        &mut stream,
+                        400,
+                        &json!({ "ok": false, "error": "The request body must be valid JSON." }),
+                    )?;
                     return Ok(());
                 }
             };
             let action = match parsed.get("action").and_then(|value| value.as_str()) {
                 Some(action) => action,
                 None => {
-                    write_json(&mut stream, 400, &json!({ "ok": false, "error": "Missing action." }))?;
+                    write_json(
+                        &mut stream,
+                        400,
+                        &json!({ "ok": false, "error": "Missing action." }),
+                    )?;
                     return Ok(());
                 }
             };
             if !ALLOWED_ACTIONS.contains(&action) {
-                write_json(&mut stream, 400, &json!({ "ok": false, "error": format!("Unknown action: {action}") }))?;
+                write_json(
+                    &mut stream,
+                    400,
+                    &json!({ "ok": false, "error": format!("Unknown action: {action}") }),
+                )?;
                 return Ok(());
             }
             let args = parsed.get("args").cloned().unwrap_or_else(|| json!({}));
@@ -540,10 +625,18 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<ControlState>, app: &App
             }
         }
         (_, "/v1/health" | "/v1/state" | "/v1/screenshot" | "/v1/action") => {
-            write_json(&mut stream, 405, &json!({ "ok": false, "error": "Method not allowed." }))?;
+            write_json(
+                &mut stream,
+                405,
+                &json!({ "ok": false, "error": "Method not allowed." }),
+            )?;
         }
         _ => {
-            write_json(&mut stream, 404, &json!({ "ok": false, "error": "Not found." }))?;
+            write_json(
+                &mut stream,
+                404,
+                &json!({ "ok": false, "error": "Not found." }),
+            )?;
         }
     }
     Ok(())
@@ -561,11 +654,13 @@ mod capture {
     use std::ptr;
     use windows_sys::Win32::Foundation::{HWND, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
-        CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject,
-        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
+        ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
     };
     use windows_sys::Win32::Storage::Xps::PrintWindow;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, IsIconic, IsWindowVisible, IsZoomed};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, IsIconic, IsWindowVisible, IsZoomed,
+    };
 
     // Render the full window content, including DirectComposition/WebView2 surfaces.
     const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
@@ -714,7 +809,13 @@ pub fn start(state: &Arc<ControlState>, app: AppHandle) -> Result<bool, String> 
     Ok(true)
 }
 
-pub fn respond(state: &ControlState, request_id: &str, ok: bool, data: Option<Value>, error: Option<String>) -> Result<(), String> {
+pub fn respond(
+    state: &ControlState,
+    request_id: &str,
+    ok: bool,
+    data: Option<Value>,
+    error: Option<String>,
+) -> Result<(), String> {
     state.respond(request_id, ok, data, error)
 }
 
@@ -728,13 +829,21 @@ mod tests {
 
     #[test]
     fn flag_enables_even_when_elevated() {
-        let args = vec!["rterminal.exe".to_string(), "--elevated".to_string(), "--control".to_string()];
+        let args = vec![
+            "rterminal.exe".to_string(),
+            "--elevated".to_string(),
+            "--control".to_string(),
+        ];
         assert!(control_requested(&args, None));
     }
 
     #[test]
     fn env_does_not_leak_into_elevated_relaunch() {
-        let args = vec!["rterminal.exe".to_string(), "--elevated".to_string(), "--shell=powershell".to_string()];
+        let args = vec![
+            "rterminal.exe".to_string(),
+            "--elevated".to_string(),
+            "--shell=powershell".to_string(),
+        ];
         assert!(!control_requested(&args, Some("1")));
     }
 
