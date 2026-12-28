@@ -295,7 +295,7 @@ impl PtySession {
 
 #[derive(Default)]
 pub struct PtyManager {
-    sessions: Mutex<HashMap<String, Arc<PtySession>>>,
+    sessions: Arc<Mutex<HashMap<String, Arc<PtySession>>>>,
 }
 
 impl PtyManager {
@@ -389,7 +389,13 @@ impl PtyManager {
             sessions.insert(id.clone(), session.clone());
         }
 
-        if let Err(err) = start_threads(app.clone(), session.clone(), child, reader) {
+        if let Err(err) = start_threads(
+            app.clone(),
+            session.clone(),
+            child,
+            reader,
+            self.sessions.clone(),
+        ) {
             lock(&self.sessions).remove(&id);
             session.finish(None);
             session.close();
@@ -443,6 +449,7 @@ fn start_threads(
     session: Arc<PtySession>,
     mut child: Box<dyn Child + Send + Sync>,
     mut reader: Box<dyn Read + Send>,
+    sessions: Arc<Mutex<HashMap<String, Arc<PtySession>>>>,
 ) -> Result<(), String> {
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
     let id = session.id.clone();
@@ -473,6 +480,7 @@ fn start_threads(
     let emit_id = id.clone();
     let emit_app = app.clone();
     let emit_session = session.clone();
+    let emit_sessions = sessions.clone();
     thread::Builder::new()
         .name(format!("rt-emit-{}", short_id(&emit_id)))
         .spawn(move || {
@@ -500,6 +508,18 @@ fn start_threads(
                     code,
                 },
             );
+            // The exit event is out. Drop the manager's reference so ConPTY handles are
+            // released while the tab stays open showing its final output.
+            {
+                let mut guard = lock(&emit_sessions);
+                let same_session = guard
+                    .get(&emit_id)
+                    .is_some_and(|existing| Arc::ptr_eq(existing, &emit_session));
+                if same_session {
+                    guard.remove(&emit_id);
+                }
+            }
+            emit_session.close();
         })
         .map_err(|e| format!("Could not start the terminal output stream: {e}"))?;
 

@@ -90,8 +90,9 @@ Confirmed scope (from the product owner):
 - **Endpoints:**
   - `GET /v1/health` → `{ ok, app, protocol, version, pid, elevated }`
   - `GET /v1/state` → `{ ok, data }` with frontend state plus `window` (`width`, `height`, `visible`, `minimized`, `maximized`) and `control` info.
-  - `GET /v1/screenshot` → PNG bytes. Uses `PrintWindow(hwnd, dc, PW_RENDERFULLCONTENT)` and the client rect, so no focus change or mouse movement is needed.
-  - `POST /v1/action` with `{ "action": name, "args": { ... } }` → `{ ok, data }` or `{ ok: false, error }`.
+  - `GET /v1/screenshot` → PNG bytes. Uses `PrintWindow(hwnd, dc, PW_RENDERFULLCONTENT)` and the client rect, so no focus change or mouse movement is needed. If the window is minimized, returns 409 JSON (`Restore it before taking a screenshot.`); check `window.minimized` in `/v1/state`.
+  - `POST /v1/action` with `{ "action": name, "args": { ... } }` → `{ ok, data }` or `{ ok: false, error }`. Bad JSON or unknown actions return 400. A body over 256 KiB is drained up to a bound and rejected with 413 JSON.
+- **HTTP status codes:** 400 bad request, 401 missing/wrong token, 403 bad Host or any Origin, 404 unknown path, 405 wrong method, 409 screenshot unavailable (minimized), 413 body too large, 503 page bridge unavailable. Processed page errors return HTTP 200 with `{ ok: false, error }`.
 - **Actions:** `state`, `terminal_text { tabId?, maxLines? }`, `new_tab { shellId?, wslDistro? }`, `close_tab { tabId? }`, `select_tab { tabId? | index? }`, `send_text { tabId?, text, appendNewline? }`, `shortcut { keys: ["ctrl","shift","t"] }`, `search { operation: open|close|toggle|query|next|previous, query? }`, `menu { operation: open|close|toggle|pick, shellId?, wslDistro?, action? }`. Tab indexes are 0-based. The page executes actions through the `control://request` event and replies with `control_respond`.
 - **Background rendering:** `tauri.conf.json` passes `--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling` (the first three features are Tauri's defaults, repeated because custom args replace them). This keeps the WebGL terminal painting while the window is covered, so screenshots stay current without stealing focus.
 - **Client:** `python tools/rtctl.py health`, `state`, `text [--tab ID] [--max-lines N]`, `shot [--out FILE]`, `action NAME --args '{...}'`. Add `--pid` when several instances run.
@@ -140,9 +141,10 @@ Confirmed scope (from the product owner):
 - [x] Frontend shell: custom title bar, tabs, shell picker, admin action, xterm.js (Fit/WebGL/Search/Web Links), shortcuts, search bar, toasts. TypeScript and Vite build pass.
 - [x] Fixed terminal rendering: imported `@xterm/xterm/css/xterm.css`, fixed title bar icon markup, enabled proposed API for search decorations, and kept WebView2 painting while covered.
 - [x] Control API (loopback HTTP, opt-in) with offscreen screenshots and `tools/rtctl.py`. Verified state, input, tabs, shortcuts, menu, search, screenshots, auth (401/403), disabled-by-default, and last-tab clean close. 26 Rust unit tests pass; TypeScript/Vite build passes.
-- [ ] Live checks: non-elevated (standard user) UI, UAC admin relaunch, clipboard copy/paste, physical window resize.
-- [ ] Fidelity + polish.
-- [ ] Release builds: NSIS, MSI, standalone exe.
+- [x] Release build (`npx tauri build`): `src-tauri/target/release/rterminal.exe`, `src-tauri/target/release/bundle/nsis/rterminal_0.1.0_x64-setup.exe`, `src-tauri/target/release/bundle/msi/rterminal_0.1.0_x64_en-US.msi`. Release exe smoke-tested through the control API (PowerShell I/O, offscreen PNG, WSL-missing tab, last-tab close with exit code 0, discovery file removed).
+- [x] Final audit performed once. Fixed findings: minimized screenshot returns 409 instead of a tiny PNG; oversized bodies are drained and return 413 JSON; diagnostics console wrapper only installs when `--control` is active; exited PTY sessions are pruned from the manager after the exit event so ConPTY handles are released.
+- [ ] Live checks that this machine cannot provide: standard-user (non-elevated) UI and Admin button, real UAC approve/cancel, clipboard copy/paste, physical window resize, installer run, link click. The app runs elevated here and focus changes are not allowed.
+- [ ] Deferred refactors (not bugs): split `src/app.ts` and `src-tauri/src/control.rs` into smaller modules, add frontend Vitest tests, derive frontend shell fallbacks from bootstrap metadata.
 
 ## 7. Troubleshooting Lessons
 
@@ -156,3 +158,8 @@ Confirmed scope (from the product owner):
 - The output batcher must return as soon as its deadline passes. Otherwise a continuous burst can keep growing local batches and delay every emit.
 - Headless `--control` launches from a shell subshell die when that shell exits. Launch the app with a persistent background process; otherwise the discovery file can be left stale (now pruned on next start).
 - Windows PowerShell/PSReadLine sends `ESC[6n` (DSR) at startup; xterm handles cursor position queries, but wait until the first prompt appears before sending API input to avoid a startup race.
+- `PrintWindow` on a minimized window returns a tiny 144×19 image with HTTP 200. Check `IsIconic` first and return 409 with a clear message.
+- Closing a socket while request-body bytes are unread sends a TCP RST on Windows, so the client sees an empty reply. Drain the declared body (bounded) before writing a 413.
+- The emitter thread removes an exited session from `PtyManager.sessions` after emitting `pty://exit` and closes its handles. The tab stays open with final output, but ConPTY resources are released. `close_session` remains idempotent for already-pruned sessions.
+- `console.warn`/`console.error` and window error hooks are wrapped only when `--control` is active; normal launches keep clean console behavior.
+- `rtctl.py shot` prints `Screenshot failed (HTTP 409): ...` when the window is minimized.

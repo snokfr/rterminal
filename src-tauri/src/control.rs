@@ -388,7 +388,29 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
+/// Consume a bounded amount of an oversized body before replying. Closing a socket with
+/// unread request bytes makes Windows send a TCP reset, which hides the 413 response.
+fn drain_request_body(stream: &mut TcpStream, buffered_body: usize, content_length: usize) {
+    const MAX_DRAIN_BYTES: usize = 4 * 1024 * 1024;
+    let target = content_length.min(MAX_DRAIN_BYTES);
+    let mut remaining = target.saturating_sub(buffered_body);
+    if remaining == 0 {
+        return;
+    }
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(750)));
+    let mut temp = [0u8; 8192];
+    while remaining > 0 {
+        let want = remaining.min(temp.len());
+        match stream.read(&mut temp[..want]) {
+            Ok(0) => break,
+            Ok(n) => remaining -= n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String)> {
     let mut buffer: Vec<u8> = Vec::with_capacity(4096);
     let mut temp = [0u8; 4096];
     let header_end = loop {
@@ -396,15 +418,18 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
             break position;
         }
         if buffer.len() > MAX_HEADER_BYTES {
-            return Err("Request headers are too large.".to_string());
+            return Err((400, "Request headers are too large.".to_string()));
         }
         match stream.read(&mut temp) {
             Ok(0) => {
-                return Err("The client closed the connection before sending a request.".to_string())
+                return Err((
+                    400,
+                    "The client closed the connection before sending a request.".to_string(),
+                ))
             }
             Ok(n) => buffer.extend_from_slice(&temp[..n]),
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(err) => return Err(format!("Could not read the request: {err}")),
+            Err(err) => return Err((400, format!("Could not read the request: {err}"))),
         }
     };
 
@@ -412,15 +437,15 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
     let mut lines = head.split("\r\n");
     let request_line = lines
         .next()
-        .ok_or_else(|| "Missing request line.".to_string())?;
+        .ok_or_else(|| (400, "Missing request line.".to_string()))?;
     let mut parts = request_line.split_whitespace();
     let method = parts
         .next()
-        .ok_or_else(|| "Missing HTTP method.".to_string())?
+        .ok_or_else(|| (400, "Missing HTTP method.".to_string()))?
         .to_ascii_uppercase();
     let target = parts
         .next()
-        .ok_or_else(|| "Missing request path.".to_string())?;
+        .ok_or_else(|| (400, "Missing request path.".to_string()))?;
     let path = target.split('?').next().unwrap_or(target).to_string();
 
     let mut headers = HashMap::new();
@@ -434,15 +459,20 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(0);
     if content_length > MAX_BODY_BYTES {
-        return Err("Request body is too large.".to_string());
+        let buffered_body = buffer.len().saturating_sub(header_end + 4);
+        drain_request_body(stream, buffered_body, content_length);
+        return Err((
+            413,
+            format!("Request body is too large (limit {MAX_BODY_BYTES} bytes)."),
+        ));
     }
     let mut body = buffer[header_end + 4..].to_vec();
     while body.len() < content_length {
         match stream.read(&mut temp) {
-            Ok(0) => return Err("Request body ended early.".to_string()),
+            Ok(0) => return Err((400, "Request body ended early.".to_string())),
             Ok(n) => body.extend_from_slice(&temp[..n]),
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(err) => return Err(format!("Could not read the request body: {err}")),
+            Err(err) => return Err((400, format!("Could not read the request body: {err}"))),
         }
     }
     body.truncate(content_length);
@@ -467,6 +497,8 @@ fn reason_phrase(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
+        413 => "Payload Too Large",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "Response",
@@ -506,8 +538,12 @@ fn handle_connection(
 
     let request = match read_http_request(&mut stream) {
         Ok(request) => request,
-        Err(message) => {
-            let _ = write_json(&mut stream, 400, &json!({ "ok": false, "error": message }));
+        Err((status, message)) => {
+            let _ = write_json(
+                &mut stream,
+                status,
+                &json!({ "ok": false, "error": message }),
+            );
             return Ok(());
         }
     };
@@ -579,7 +615,7 @@ fn handle_connection(
             match capture::capture_png(hwnd) {
                 Ok(png) => write_http(&mut stream, 200, "image/png", &png)?,
                 Err(message) => {
-                    write_json(&mut stream, 500, &json!({ "ok": false, "error": message }))?;
+                    write_json(&mut stream, 409, &json!({ "ok": false, "error": message }))?;
                 }
             }
         }
@@ -689,6 +725,11 @@ mod capture {
         let raw = hwnd_raw.ok_or_else(|| "The main window handle is not available.".to_string())?;
         let hwnd = raw as HWND;
         unsafe {
+            if IsIconic(hwnd) != 0 {
+                return Err(
+                    "The window is minimized. Restore it before taking a screenshot.".to_string(),
+                );
+            }
             let mut rect: RECT = std::mem::zeroed();
             if GetClientRect(hwnd, &mut rect) == 0 {
                 return Err("Could not measure the window.".to_string());

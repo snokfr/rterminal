@@ -95,12 +95,16 @@ export class App {
   }
 
   async init(): Promise<void> {
-    this.installDiagnostics();
     const info = await api.bootstrap();
     this.version = info.version;
     this.elevated = info.elevated;
     this.shells = info.shells;
     this.controlEnabled = info.controlEnabled;
+    // Diagnostics are only collected for API-driven runs so normal app sessions keep
+    // their console behavior untouched.
+    if (this.controlEnabled) {
+      this.installDiagnostics();
+    }
 
     this.buildDom();
     this.bindUi();
@@ -1547,6 +1551,7 @@ export class App {
   }
 
   private installDiagnostics(): void {
+    // Gated by controlEnabled in init(): automations read diagnostics, users do not.
     const record = (level: string, values: unknown[]): void => {
       const text = values.map((value) => errorMessage(value)).join(" ").slice(0, 500);
       this.diagnostics.push(`${level}: ${text}`);
