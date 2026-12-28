@@ -1,5 +1,232 @@
+mod elevation;
+mod pty;
+mod shells;
+
+use pty::PtyManager;
+use serde::Serialize;
+use std::sync::Arc;
+use tauri::{Manager, WindowEvent};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ShellLaunch {
+    shell_id: String,
+    wsl_distro: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BootstrapInfo {
+    version: String,
+    elevated: bool,
+    launch_shell: Option<ShellLaunch>,
+    shells: Vec<shells::ShellInfo>,
+}
+
+/// Parse elevated-launch arguments. The `--elevated` flag is only honored when Windows
+/// reports that this process token is actually elevated.
+fn parse_launch_request(args: &[String], actually_elevated: bool) -> Option<ShellLaunch> {
+    if !actually_elevated {
+        return None;
+    }
+    let mut elevated_flag = false;
+    let mut shell_id: Option<String> = None;
+    let mut wsl_distro: Option<String> = None;
+
+    for arg in args.iter().skip(1) {
+        if arg == "--elevated" {
+            elevated_flag = true;
+        } else if let Some(value) = arg.strip_prefix("--shell=") {
+            shell_id = Some(value.to_string());
+        } else if let Some(value) = arg.strip_prefix("--wsl-distro=") {
+            wsl_distro = Some(value.to_string());
+        }
+    }
+
+    if !elevated_flag {
+        return None;
+    }
+    let raw_shell = shell_id?;
+    let spec = shells::parse_shell_spec(&raw_shell, wsl_distro.as_deref()).ok()?;
+
+    let normalized_id = match (&spec.kind, &spec.wsl_distro) {
+        (shells::ShellKind::PowerShell, _) => "powershell".to_string(),
+        (shells::ShellKind::Cmd, _) => "cmd".to_string(),
+        (shells::ShellKind::Wsl, Some(distro)) => format!("wsl:{distro}"),
+        (shells::ShellKind::Wsl, None) => "wsl".to_string(),
+    };
+
+    Some(ShellLaunch { shell_id: normalized_id, wsl_distro: spec.wsl_distro })
+}
+
+#[tauri::command]
+async fn bootstrap() -> Result<BootstrapInfo, String> {
+    let elevated = elevation::is_elevated();
+    let args: Vec<String> = std::env::args().collect();
+    let launch_shell = parse_launch_request(&args, elevated);
+    let catalog = tauri::async_runtime::spawn_blocking(shells::shell_catalog)
+        .await
+        .map_err(|e| format!("Could not list shells: {e}"))?;
+    Ok(BootstrapInfo {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        elevated,
+        launch_shell,
+        shells: catalog,
+    })
+}
+
+#[tauri::command]
+async fn create_session(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<PtyManager>>,
+    id: String,
+    shell_id: String,
+    wsl_distro: Option<String>,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    let manager = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        manager.create(&app, id, &shell_id, wsl_distro.as_deref(), cols, rows)
+    })
+    .await
+    .map_err(|e| format!("Could not start the shell: {e}"))?
+}
+
+#[tauri::command]
+fn write_session(state: tauri::State<'_, Arc<PtyManager>>, id: String, data: String) -> Result<(), String> {
+    state.write(&id, &data)
+}
+
+#[tauri::command]
+fn resize_session(state: tauri::State<'_, Arc<PtyManager>>, id: String, cols: u16, rows: u16) -> Result<(), String> {
+    state.resize(&id, cols, rows)
+}
+
+#[tauri::command]
+async fn close_session(state: tauri::State<'_, Arc<PtyManager>>, id: String) -> Result<(), String> {
+    let manager = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || manager.close(&id))
+        .await
+        .map_err(|e| format!("Could not close the shell: {e}"))?
+}
+
+#[tauri::command]
+async fn elevate_shell(shell_id: String, wsl_distro: Option<String>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        elevation::elevate_to_admin(&shell_id, wsl_distro.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Could not start the elevated window: {e}"))?
+}
+
+#[tauri::command]
+async fn open_external_url(url: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || elevation::open_external_url(&url))
+        .await
+        .map_err(|e| format!("Could not open the link: {e}"))?
+}
+
+#[tauri::command]
+async fn clipboard_read_text() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut clipboard =
+            arboard::Clipboard::new().map_err(|e| format!("Could not access the clipboard: {e}"))?;
+        match clipboard.get_text() {
+            Ok(text) => Ok(text),
+            Err(arboard::Error::ContentNotAvailable) => Ok(String::new()),
+            Err(e) => Err(format!("Could not read the clipboard: {e}")),
+        }
+    })
+    .await
+    .map_err(|e| format!("Could not read the clipboard: {e}"))?
+}
+
+#[tauri::command]
+async fn clipboard_write_text(text: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut clipboard =
+            arboard::Clipboard::new().map_err(|e| format!("Could not access the clipboard: {e}"))?;
+        clipboard
+            .set_text(text)
+            .map_err(|e| format!("Could not copy to the clipboard: {e}"))
+    })
+    .await
+    .map_err(|e| format!("Could not copy to the clipboard: {e}"))?
+}
+
 pub fn run() {
+    let manager = Arc::new(PtyManager::default());
+
     tauri::Builder::default()
+        .manage(manager)
+        .invoke_handler(tauri::generate_handler![
+            bootstrap,
+            create_session,
+            write_session,
+            resize_session,
+            close_session,
+            elevate_shell,
+            open_external_url,
+            clipboard_read_text,
+            clipboard_write_text
+        ])
+        .on_window_event(|window, event| {
+            if let WindowEvent::Destroyed = event {
+                if let Some(state) = window.try_state::<Arc<PtyManager>>() {
+                    state.close_all();
+                }
+            }
+        })
         .run(tauri::generate_context!())
         .expect("error while running rterminal");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn launch_request_ignores_flag_without_real_elevation() {
+        let input = args(&["rterminal.exe", "--elevated", "--shell=cmd"]);
+        assert_eq!(parse_launch_request(&input, false), None);
+    }
+
+    #[test]
+    fn launch_request_requires_elevated_flag() {
+        let input = args(&["rterminal.exe", "--shell=cmd"]);
+        assert_eq!(parse_launch_request(&input, true), None);
+    }
+
+    #[test]
+    fn launch_request_normalizes_selected_shells() {
+        let input = args(&["rterminal.exe", "--elevated", "--shell=wsl", "--wsl-distro=Ubuntu 24.04"]);
+        let launch = parse_launch_request(&input, true).unwrap();
+        assert_eq!(launch.shell_id, "wsl:Ubuntu 24.04");
+        assert_eq!(launch.wsl_distro.as_deref(), Some("Ubuntu 24.04"));
+
+        let input = args(&["rterminal.exe", "--elevated", "--shell=powershell"]);
+        assert_eq!(
+            parse_launch_request(&input, true).unwrap(),
+            ShellLaunch { shell_id: "powershell".to_string(), wsl_distro: None }
+        );
+
+        let input = args(&["rterminal.exe", "--elevated", "--shell=cmd"]);
+        assert_eq!(
+            parse_launch_request(&input, true).unwrap(),
+            ShellLaunch { shell_id: "cmd".to_string(), wsl_distro: None }
+        );
+    }
+
+    #[test]
+    fn launch_request_rejects_unknown_or_malformed_shells() {
+        let input = args(&["rterminal.exe", "--elevated", "--shell=bash"]);
+        assert_eq!(parse_launch_request(&input, true), None);
+        let input = args(&["rterminal.exe", "--elevated", "--shell=wsl", "--wsl-distro=bad\nname"]);
+        assert_eq!(parse_launch_request(&input, true), None);
+    }
 }

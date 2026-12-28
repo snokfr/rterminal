@@ -110,13 +110,18 @@ Confirmed scope (from the product owner):
 ## 6. Progress Log
 
 - [x] Scope confirmed with product owner.
-- [x] Plan and initial knowledge base created.
-- [ ] Baseline project scaffold.
-- [ ] Rust backend.
+- [x] Plan and initial knowledge base created. Plan approved before app code.
+- [x] Baseline project scaffold: Vite 8 + TypeScript 5.9 + Tauri 2.13, icons, bundled JetBrains Mono, custom frameless window config. `npm run build` passes.
+- [x] Rust backend: shells, PTY manager, batched output, Job Object cleanup, elevation, clipboard, URL opening. 22 unit tests pass.
 - [ ] Frontend shell.
 - [ ] Fidelity + polish.
 - [ ] Tests + builds.
 
 ## 7. Troubleshooting Lessons
 
-(Record issues and fixes here as they are found.)
+- Tauri 2 `AppHandle` implements `Emitter`; event payloads must be `Clone + Serialize`.
+- In `windows-sys` 0.61, `OpenProcessToken` is in `Win32::System::Threading`, not `Win32::Security`.
+- `cargo test ... | tail` hides the cargo exit code in bash. Capture `PIPESTATUS` or redirect to a log and read `$?`.
+- xterm.js `FitAddon` subtracts padding from the `.xterm` element, not from its parent. Put terminal padding on `.xterm` so proposed rows and columns stay exact.
+- `SearchAddon` result indexes are 0-based; `onDidChangeResults` fires only when decorations are requested.
+- The output batcher must return as soon as its deadline passes. Otherwise a continuous burst can keep growing local batches and delay every emit.
