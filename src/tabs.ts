@@ -3,12 +3,13 @@ import { api, decodeBase64, errorMessage } from "./api";
 import type { ExitPayload, OutputPayload, ShellInfo, ShellLaunch } from "./api";
 import type { ControlTabInfo } from "./control-bridge";
 import { defaultLaunch, findShell, launchForShell, titleForShell } from "./shell-meta";
+import { PendingInputBuffer } from "./tab-input";
+import { controlTabSnapshots, terminalTextSnapshot } from "./tab-snapshots";
 import type { TabStrip, TabStripItem } from "./tab-strip";
 import { TerminalView } from "./terminal";
 import { controlText } from "./ui";
 
 const RESIZE_DEBOUNCE_MS = 24;
-const MAX_BUFFERED_INPUT_CHARS = 256 * 1024;
 
 export interface Tab extends TabStripItem {
   shell: ShellInfo;
@@ -17,8 +18,7 @@ export interface Tab extends TabStripItem {
   view: TerminalView;
   sentCols: number;
   sentRows: number;
-  pendingInput: string[];
-  pendingInputBytes: number;
+  pendingInput: PendingInputBuffer;
   resizeTimer: number;
 }
 
@@ -146,8 +146,7 @@ export class TabManager {
       view: null as unknown as TerminalView,
       sentCols: 0,
       sentRows: 0,
-      pendingInput: [],
-      pendingInputBytes: 0,
+      pendingInput: new PendingInputBuffer(),
       resizeTimer: 0,
     };
 
@@ -213,8 +212,7 @@ export class TabManager {
       }
       tab.state = "exited";
       tab.exitCode = null;
-      tab.pendingInput = [];
-      tab.pendingInputBytes = 0;
+      tab.pendingInput.clear();
       const detail = controlText(errorMessage(error));
       tab.view.writeNotice(
         `\r\n\x1b[1;31mCould not start ${tab.title}.\x1b[0m\r\n\x1b[2m${detail}\x1b[0m\r\n`,
@@ -239,11 +237,9 @@ export class TabManager {
     if (tab.view.cols !== cols || tab.view.rows !== rows) {
       this.pushResize(tab, tab.view.cols, tab.view.rows);
     }
-    const buffered = tab.pendingInput;
-    tab.pendingInput = [];
-    tab.pendingInputBytes = 0;
-    if (buffered.length > 0) {
-      this.writeToSession(tab, buffered.join(""));
+    const buffered = tab.pendingInput.take();
+    if (buffered) {
+      this.writeToSession(tab, buffered);
     }
     this.renderStrip();
     if (this.activeId === tab.id) {
@@ -352,8 +348,7 @@ export class TabManager {
     }
     tab.state = "exited";
     tab.exitCode = payload.code;
-    tab.pendingInput = [];
-    tab.pendingInputBytes = 0;
+    tab.pendingInput.clear();
     if (tab.resizeTimer) {
       window.clearTimeout(tab.resizeTimer);
       tab.resizeTimer = 0;
@@ -378,57 +373,14 @@ export class TabManager {
     return { buffered: false, chars: payload.length };
   }
 
-  /** Buffer text, last `maxLines` lines of the terminal buffer with cursor metadata. */
+  /** Last `maxLines` lines of the terminal buffer with cursor metadata. */
   terminalText(tab: Tab, maxLines: number): Record<string, unknown> {
-    const buffer = tab.view.term.buffer.active;
-    const total = buffer.length;
-    const allLines: string[] = [];
-    for (let i = 0; i < total; i += 1) {
-      allLines.push(buffer.getLine(i)?.translateToString(true) ?? "");
-    }
-    while (allLines.length > 0 && allLines[allLines.length - 1] === "") {
-      allLines.pop();
-    }
-    const start = Math.max(0, allLines.length - maxLines);
-    const lines = allLines.slice(start);
-    return {
-      tabId: tab.id,
-      title: tab.title,
-      state: tab.state,
-      exitCode: tab.exitCode,
-      cols: tab.view.cols,
-      rows: tab.view.rows,
-      totalLines: total,
-      startLine: start,
-      cursorX: buffer.cursorX,
-      cursorY: buffer.cursorY,
-      viewportY: buffer.viewportY,
-      baseY: buffer.baseY,
-      hasSelection: tab.view.hasSelection(),
-      selection: tab.view.getSelection(),
-      text: lines.join("\n"),
-    };
+    return terminalTextSnapshot(tab, maxLines);
   }
 
   /** Tab snapshots for the control API state action. */
   controlTabs(): ControlTabInfo[] {
-    return this.tabs.map((tab) => ({
-      id: tab.id,
-      title: tab.title,
-      shellId: tab.shell.id,
-      shellKind: tab.shell.kind,
-      shellLabel: tab.shell.label,
-      shellDetail: tab.shell.detail,
-      wslDistro: tab.shell.wslDistro,
-      state: tab.state,
-      exitCode: tab.exitCode,
-      active: tab.id === this.activeId,
-      cols: tab.view.cols,
-      rows: tab.view.rows,
-      sentCols: tab.sentCols,
-      sentRows: tab.sentRows,
-      hasSelection: tab.view.hasSelection(),
-    }));
+    return controlTabSnapshots(this.tabs, this.activeId);
   }
 
   activeSelection(): string {
@@ -473,10 +425,7 @@ export class TabManager {
       return;
     }
     if (tab.state === "starting") {
-      if (tab.pendingInputBytes + data.length <= MAX_BUFFERED_INPUT_CHARS) {
-        tab.pendingInput.push(data);
-        tab.pendingInputBytes += data.length;
-      }
+      tab.pendingInput.append(data);
       return;
     }
     this.writeToSession(tab, data);

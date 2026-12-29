@@ -27,12 +27,14 @@ export interface MenuPick {
   action: string;
 }
 
+export type MenuLaunchMode = "new-tab" | "elevate" | "deelevate";
+
 export interface ShellMenuHost {
   shells(): readonly ShellInfo[];
   isElevated(): boolean;
   version(): string;
-  /** Launch a new tab or elevated window for a catalog entry. */
-  onSelectShell(shell: ShellInfo, admin: boolean): void;
+  /** Open a new tab, an elevated window, or a window without admin rights. */
+  onSelectShell(shell: ShellInfo, mode: MenuLaunchMode): void;
 }
 
 /** Owns the shell picker popup: rendering, keyboard navigation, and item actions. */
@@ -156,35 +158,41 @@ export class ShellMenu {
       menu.append(note);
     }
 
-    const addHeading = (label: string, admin: boolean): void => {
+    const addHeading = (label: string, kind: "plain" | "admin" | "standard" = "plain"): void => {
       const heading = document.createElement("div");
-      heading.className = `menu-heading${admin ? " is-admin" : ""}`;
-      if (admin) {
+      heading.className = `menu-heading${kind === "plain" ? "" : ` is-${kind}`}`;
+      if (kind === "admin") {
         heading.append(iconSpan("icon icon-12", icons.shield));
+      } else if (kind === "standard") {
+        heading.append(iconSpan("icon icon-12", icons.user));
       }
       const title = document.createElement("span");
       title.textContent = label;
       heading.append(title);
-      if (admin) {
+      if (kind !== "plain") {
         const hint = document.createElement("span");
         hint.className = "menu-heading-hint";
-        hint.textContent = "New window";
+        hint.textContent = kind === "standard" ? "runas" : "New window";
         heading.append(hint);
       }
       menu.append(heading);
     };
 
-    const addItem = (shell: ShellInfo, admin: boolean): void => {
+    const addItem = (shell: ShellInfo, action: MenuLaunchMode): void => {
+      const admin = action === "elevate";
       const item = document.createElement("button");
       item.type = "button";
       item.className = `menu-item${admin ? " is-admin" : ""}`;
       item.setAttribute("role", "menuitem");
       item.dataset.shellId = shell.id;
       item.dataset.wslDistro = shell.wslDistro ?? "";
-      item.dataset.action = admin ? "elevate" : "new-tab";
-      item.title = admin
-        ? `Open ${shell.label} as administrator in a new window`
-        : `Open a new ${shell.label} tab`;
+      item.dataset.action = action;
+      item.title =
+        action === "elevate"
+          ? `Open ${shell.label} as administrator in a new window`
+          : action === "deelevate"
+            ? `Open ${shell.label} in a new window without administrator rights (runas)`
+            : `Open a new ${shell.label} tab`;
 
       item.append(iconSpan("menu-icon", admin ? icons.shield : shellKindIcon(shell.kind)));
       const text = document.createElement("span");
@@ -200,7 +208,7 @@ export class ShellMenu {
       menu.append(item);
     };
 
-    addHeading("New tab", false);
+    addHeading("New tab");
     if (shells.length === 0) {
       const empty = document.createElement("div");
       empty.className = "menu-empty";
@@ -208,18 +216,25 @@ export class ShellMenu {
       menu.append(empty);
     } else {
       for (const shell of shells) {
-        addItem(shell, false);
+        addItem(shell, "new-tab");
       }
     }
 
-    if (!elevated && shells.length > 0) {
+    if (shells.length > 0) {
       const separator = document.createElement("div");
       separator.className = "menu-separator";
       separator.setAttribute("role", "separator");
       menu.append(separator);
-      addHeading("Run as administrator", true);
-      for (const shell of shells) {
-        addItem(shell, true);
+      if (elevated) {
+        addHeading("Run without admin rights", "standard");
+        for (const shell of shells) {
+          addItem(shell, "deelevate");
+        }
+      } else {
+        addHeading("Run as administrator", "admin");
+        for (const shell of shells) {
+          addItem(shell, "elevate");
+        }
       }
     }
 
@@ -228,18 +243,18 @@ export class ShellMenu {
     const version = document.createElement("span");
     version.textContent = `rterminal v${this.host.version()}`;
     const status = document.createElement("span");
-    status.textContent = elevated ? "Administrator" : "Standard user";
+    status.textContent = elevated ? "Administrator" : "No admin rights";
     footer.append(version, status);
     menu.append(footer);
   }
 
   private activateItem(item: HTMLButtonElement): void {
     const shellId = item.dataset.shellId;
-    if (!shellId) {
+    const action = item.dataset.action;
+    if (!shellId || (action !== "new-tab" && action !== "elevate" && action !== "deelevate")) {
       return;
     }
     const wslDistro = item.dataset.wslDistro || null;
-    const admin = item.dataset.action === "elevate";
     const shell = this.host
       .shells()
       .find(
@@ -250,7 +265,7 @@ export class ShellMenu {
       return;
     }
     this.close(false);
-    this.host.onSelectShell(shell, admin);
+    this.host.onSelectShell(shell, action);
   }
 
   private readonly onClick = (event: MouseEvent): void => {

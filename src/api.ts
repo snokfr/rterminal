@@ -65,6 +65,9 @@ export const api = {
   elevateShell: (shellId: string, wslDistro: string | null): Promise<void> =>
     invoke<void>("elevate_shell", { shellId, wslDistro }),
 
+  deelevateShell: (shellId: string, wslDistro: string | null): Promise<void> =>
+    invoke<void>("deelevate_shell", { shellId, wslDistro }),
+
   openExternalUrl: (url: string): Promise<void> =>
     invoke<void>("open_external_url", { url }),
 
@@ -81,6 +84,10 @@ export const api = {
     data: unknown,
     error: string | null,
   ): Promise<void> => invoke<void>("control_respond", { requestId, ok, data, error }),
+
+  launchReady: (): Promise<void> => invoke<void>("launch_ready"),
+
+  launchFailed: (): Promise<void> => invoke<void>("launch_failed"),
 };
 
 export function listenPtyOutput(handler: (payload: OutputPayload) => void): Promise<UnlistenFn> {

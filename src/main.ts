@@ -1,7 +1,8 @@
 import "./styles.css";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { api } from "./api";
 import { App } from "./app";
-import { errorMessage } from "./api";
+import { bootApp } from "./boot";
 
 async function preloadFonts(): Promise<void> {
   if (!("fonts" in document)) {
@@ -50,20 +51,19 @@ async function boot(): Promise<void> {
   }
   const win = getCurrentWindow();
   await preloadFonts();
-  try {
-    const app = new App(root);
-    await app.init();
-  } catch (error) {
-    console.error("rterminal startup failed.", error);
-    renderFatalError(root, errorMessage(error));
-  } finally {
-    try {
+  await bootApp({
+    initApp: () => new App(root).init(),
+    showWindow: async () => {
       await win.show();
+    },
+    focusWindow: async () => {
       await win.setFocus();
-    } catch (error) {
-      console.error("Could not show the rterminal window.", error);
-    }
-  }
+    },
+    renderFatal: (message) => renderFatalError(root, message),
+    signalReady: () => api.launchReady(),
+    signalFailed: () => api.launchFailed(),
+    logError: (message, error) => console.error(message, error),
+  });
 }
 
 void boot();

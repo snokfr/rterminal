@@ -130,68 +130,6 @@ pub fn parse_shell_spec(shell_id: &str, wsl_distro: Option<&str>) -> Result<Shel
     }
 }
 
-/// Quote one argument with the Microsoft C runtime command-line rules.
-pub fn quote_windows_argument(arg: &str) -> String {
-    if arg.is_empty() {
-        return "\"\"".to_string();
-    }
-    let needs_quotes = arg.chars().any(|c| c.is_whitespace() || c == '"');
-    if !needs_quotes {
-        return arg.to_string();
-    }
-
-    let mut out = String::with_capacity(arg.len() + 2);
-    out.push('"');
-    let mut backslashes = 0usize;
-    for c in arg.chars() {
-        match c {
-            '\\' => backslashes += 1,
-            '"' => {
-                out.extend(std::iter::repeat('\\').take(backslashes * 2 + 1));
-                out.push('"');
-                backslashes = 0;
-            }
-            _ => {
-                out.extend(std::iter::repeat('\\').take(backslashes));
-                backslashes = 0;
-                out.push(c);
-            }
-        }
-    }
-    out.extend(std::iter::repeat('\\').take(backslashes * 2));
-    out.push('"');
-    out
-}
-
-/// Arguments passed to the newly elevated rterminal.exe instance.
-pub fn build_elevation_args(
-    shell_id: &str,
-    wsl_distro: Option<&str>,
-) -> Result<Vec<String>, String> {
-    let spec = parse_shell_spec(shell_id, wsl_distro)?;
-    let mut args = vec![
-        "--elevated".to_string(),
-        format!("--shell={}", spec.kind.id()),
-    ];
-    if let Some(distro) = spec.wsl_distro {
-        args.push(format!("--wsl-distro={distro}"));
-    }
-    Ok(args)
-}
-
-/// A single `lpParameters` string for ShellExecuteExW.
-pub fn build_elevation_param_string(
-    shell_id: &str,
-    wsl_distro: Option<&str>,
-) -> Result<String, String> {
-    let args = build_elevation_args(shell_id, wsl_distro)?;
-    Ok(args
-        .iter()
-        .map(|a| quote_windows_argument(a))
-        .collect::<Vec<_>>()
-        .join(" "))
-}
-
 pub fn find_on_path(executable: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     let mut names = vec![executable.to_string()];
     if !executable.to_ascii_lowercase().ends_with(".exe") {
@@ -539,40 +477,6 @@ mod tests {
         assert!(parse_shell_spec("powershell", Some("Ubuntu")).is_err());
         let long = "x".repeat(129);
         assert!(parse_shell_spec(&format!("wsl:{long}"), None).is_err());
-    }
-
-    #[test]
-    fn quotes_windows_arguments_for_runas() {
-        assert_eq!(quote_windows_argument("--elevated"), "--elevated");
-        assert_eq!(quote_windows_argument("--shell=wsl"), "--shell=wsl");
-        assert_eq!(
-            quote_windows_argument("--wsl-distro=Ubuntu 24.04"),
-            "\"--wsl-distro=Ubuntu 24.04\""
-        );
-        assert_eq!(quote_windows_argument(""), "\"\"");
-        assert_eq!(quote_windows_argument("a\"b"), "\"a\\\"b\"");
-        assert_eq!(quote_windows_argument("C:\\My Dir\\"), "\"C:\\My Dir\\\\\"");
-    }
-
-    #[test]
-    fn elevation_args_are_normalized() {
-        assert_eq!(
-            build_elevation_args("powershell", None).unwrap(),
-            vec!["--elevated".to_string(), "--shell=powershell".to_string()]
-        );
-        assert_eq!(
-            build_elevation_args("wsl:Ubuntu", None).unwrap(),
-            vec![
-                "--elevated".to_string(),
-                "--shell=wsl".to_string(),
-                "--wsl-distro=Ubuntu".to_string()
-            ]
-        );
-        assert_eq!(
-            build_elevation_param_string("wsl", Some("My Distro")).unwrap(),
-            "--elevated --shell=wsl \"--wsl-distro=My Distro\""
-        );
-        assert!(build_elevation_args("nope", None).is_err());
     }
 
     #[test]

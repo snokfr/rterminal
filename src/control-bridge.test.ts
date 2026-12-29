@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ShellInfo, ShellLaunch } from "./api";
+import type { ShellLaunch } from "./api";
 import { findShell } from "./shell-meta";
 import {
   ControlBridge,
@@ -7,13 +7,7 @@ import {
   type ControlMenuItemInfo,
   type ControlTabInfo,
 } from "./control-bridge";
-
-const shells: ShellInfo[] = [
-  { id: "powershell", kind: "powershell", label: "PowerShell", detail: "pwsh.exe", wslDistro: null },
-  { id: "cmd", kind: "cmd", label: "Command Prompt", detail: "cmd.exe", wslDistro: null },
-  { id: "wsl", kind: "wsl", label: "WSL", detail: "Default distribution", wslDistro: null },
-  { id: "wsl:Ubuntu", kind: "wsl", label: "Ubuntu", detail: "WSL distribution", wslDistro: "Ubuntu" },
-];
+import { testShells as shells } from "./test-fixtures";
 
 function tab(overrides: Partial<ControlTabInfo> = {}): ControlTabInfo {
   return {
@@ -356,6 +350,16 @@ describe("ControlBridge", () => {
       shellId: "cmd",
       wslDistro: null,
       action: "new-tab",
+    });
+    await h.bridge.execute("menu", {
+      operation: "pick",
+      shellId: "cmd",
+      action: "deelevate",
+    });
+    expect(h.menu.pick).toHaveBeenLastCalledWith({
+      shellId: "cmd",
+      wslDistro: null,
+      action: "deelevate",
     });
     await h.bridge.execute("menu", { operation: "toggle" });
     expect(h.menu.toggle).toHaveBeenCalled();

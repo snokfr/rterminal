@@ -1,42 +1,25 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, errorMessage, listenControlRequests, listenPtyExit, listenPtyOutput } from "./api";
-import type { ShellInfo, ShellLaunch } from "./api";
+import type { ShellInfo } from "./api";
 import { renderAdminSlot } from "./admin-slot";
+import { ClipboardActions } from "./clipboard-actions";
 import { ControlBridge } from "./control-bridge";
+import { createControlHost } from "./control-host";
 import { icons } from "./icons";
 import { ShellMenu } from "./menu";
 import { SearchController } from "./search";
-import { findShell, launchForShell } from "./shell-meta";
+import { launchForShell } from "./shell-meta";
+import { mountAppShell, type AppElements } from "./shell-view";
 import { resolveShortcut } from "./shortcuts";
 import { TabStrip } from "./tab-strip";
 import { TabManager } from "./tabs";
-import { iconHtml, iconSpan } from "./ui";
-
-type ToastKind = "error" | "info" | "success";
-
-interface Elements {
-  shell: HTMLElement;
-  tabs: HTMLElement;
-  newTabBtn: HTMLButtonElement;
-  menuBtn: HTMLButtonElement;
-  adminSlot: HTMLElement;
-  minBtn: HTMLButtonElement;
-  maxBtn: HTMLButtonElement;
-  closeBtn: HTMLButtonElement;
-  terminals: HTMLElement;
-  searchBar: HTMLElement;
-  searchInput: HTMLInputElement;
-  searchCount: HTMLElement;
-  searchPrev: HTMLButtonElement;
-  searchNext: HTMLButtonElement;
-  searchClose: HTMLButtonElement;
-  toastStack: HTMLElement;
-  menu: HTMLElement;
-}
+import { ToastStack } from "./toasts";
+import { iconHtml } from "./ui";
+import { WindowLauncher } from "./window-launch";
 
 /**
- * App shell: window chrome, elevation, clipboard, links, toasts, and wiring between
- * the tab/session manager, find bar, shell menu, and optional control bridge.
+ * App shell: window chrome, elevation, links, and wiring between the tab/session
+ * manager, find bar, shell menu, clipboard actions, toasts, and optional control bridge.
  */
 export class App {
   private readonly root: HTMLElement;
@@ -46,9 +29,11 @@ export class App {
   private version = "";
   private shells: ShellInfo[] = [];
   private controlEnabled = false;
-  private elevating = false;
 
-  private el!: Elements;
+  private el!: AppElements;
+  private toasts!: ToastStack;
+  private launcher!: WindowLauncher;
+  private clipboard!: ClipboardActions;
   private resizeObserver: ResizeObserver | null = null;
   private tabStrip!: TabStrip;
   private tabs!: TabManager;
@@ -58,7 +43,6 @@ export class App {
 
   private readonly unlistenFns: Array<() => void> = [];
   private readonly uiUnlistenFns: Array<() => void> = [];
-  private readonly toastTimers = new Map<HTMLElement, number>();
 
   constructor(root: HTMLElement) {
     this.root = root;
@@ -71,7 +55,8 @@ export class App {
     this.shells = info.shells;
     this.controlEnabled = info.controlEnabled;
 
-    this.buildDom();
+    this.el = mountAppShell(this.root);
+    this.toasts = new ToastStack(this.el.toastStack);
     this.createControllers();
     this.applyElevatedState();
     this.bindUi();
@@ -116,82 +101,8 @@ export class App {
   }
 
   // ---------------------------------------------------------------------------
-  // DOM construction, controllers, bindings
+  // Controllers and UI bindings
   // ---------------------------------------------------------------------------
-
-  private buildDom(): void {
-    this.root.innerHTML = `
-      <div class="app-shell" id="app-shell">
-        <header class="titlebar" data-tauri-drag-region>
-          <div class="brand" data-tauri-drag-region aria-label="rterminal">
-            <span class="brand-mark" aria-hidden="true">${icons.mark}</span>
-            <span class="brand-name" aria-hidden="true">rterminal</span>
-          </div>
-          <div class="tabs-wrap">
-            <div class="tabs" id="tabs" role="tablist" aria-label="Terminal tabs"></div>
-            <div class="new-tab-group">
-              <button class="new-tab-btn" id="new-tab-btn" type="button" aria-label="New tab" title="New tab">
-                ${iconHtml("icon", icons.plus)}
-              </button>
-              <button class="new-tab-btn menu-toggle" id="shell-menu-btn" type="button" aria-label="Choose shell" aria-haspopup="menu" aria-expanded="false" title="Choose shell">
-                ${iconHtml("icon icon-sm", icons.chevronDown)}
-              </button>
-            </div>
-          </div>
-          <div class="drag-spacer" data-tauri-drag-region></div>
-          <div class="titlebar-actions" id="admin-slot"></div>
-          <div class="window-controls">
-            <button class="window-btn" id="win-min" type="button" aria-label="Minimize" title="Minimize">${iconHtml("icon icon-12", icons.minimize)}</button>
-            <button class="window-btn" id="win-max" type="button" aria-label="Maximize" title="Maximize">${iconHtml("icon icon-12", icons.maximize)}</button>
-            <button class="window-btn is-close" id="win-close" type="button" aria-label="Close" title="Close">${iconHtml("icon icon-12", icons.close)}</button>
-          </div>
-        </header>
-
-        <main class="workspace">
-          <div class="terminal-stack" id="terminals"></div>
-          <div class="search-bar" id="search-bar" role="search" hidden>
-            ${iconHtml("icon icon-14 search-icon", icons.search)}
-            <input class="search-input" id="search-input" type="text" placeholder="Find in terminal" aria-label="Find in terminal" autocomplete="off" autocapitalize="off" spellcheck="false" />
-            <span class="search-count" id="search-count" aria-live="polite"></span>
-            <button class="search-btn" id="search-prev" type="button" aria-label="Previous match" title="Previous match (Shift+Enter)">${iconHtml("icon icon-14", icons.arrowUp)}</button>
-            <button class="search-btn" id="search-next" type="button" aria-label="Next match" title="Next match (Enter)">${iconHtml("icon icon-14", icons.arrowDown)}</button>
-            <button class="search-btn" id="search-close" type="button" aria-label="Close search" title="Close search (Esc)">${iconHtml("icon icon-14", icons.close)}</button>
-          </div>
-          <div class="toast-stack" id="toast-stack" aria-live="polite" aria-atomic="false"></div>
-        </main>
-
-        <div class="shell-menu" id="shell-menu" role="menu" aria-label="Choose shell" hidden></div>
-      </div>
-    `;
-
-    this.el = {
-      shell: this.must<HTMLElement>("#app-shell"),
-      tabs: this.must<HTMLElement>("#tabs"),
-      newTabBtn: this.must<HTMLButtonElement>("#new-tab-btn"),
-      menuBtn: this.must<HTMLButtonElement>("#shell-menu-btn"),
-      adminSlot: this.must<HTMLElement>("#admin-slot"),
-      minBtn: this.must<HTMLButtonElement>("#win-min"),
-      maxBtn: this.must<HTMLButtonElement>("#win-max"),
-      closeBtn: this.must<HTMLButtonElement>("#win-close"),
-      terminals: this.must<HTMLElement>("#terminals"),
-      searchBar: this.must<HTMLElement>("#search-bar"),
-      searchInput: this.must<HTMLInputElement>("#search-input"),
-      searchCount: this.must<HTMLElement>("#search-count"),
-      searchPrev: this.must<HTMLButtonElement>("#search-prev"),
-      searchNext: this.must<HTMLButtonElement>("#search-next"),
-      searchClose: this.must<HTMLButtonElement>("#search-close"),
-      toastStack: this.must<HTMLElement>("#toast-stack"),
-      menu: this.must<HTMLElement>("#shell-menu"),
-    };
-  }
-
-  private must<T extends Element>(selector: string): T {
-    const element = this.root.querySelector<T>(selector);
-    if (!element) {
-      throw new Error(`Missing UI element: ${selector}`);
-    }
-    return element;
-  }
 
   private createControllers(): void {
     this.search = new SearchController(
@@ -216,10 +127,12 @@ export class App {
         shells: () => this.shells,
         isElevated: () => this.elevated,
         version: () => this.version,
-        onSelectShell: (shell, admin) => {
+        onSelectShell: (shell, mode) => {
           const launch = launchForShell(shell);
-          if (admin) {
-            void this.elevateLaunch(launch);
+          if (mode === "elevate") {
+            void this.launcher.elevate(launch);
+          } else if (mode === "deelevate") {
+            void this.launcher.deelevate(launch);
           } else {
             this.tabs.openTab(launch, true);
           }
@@ -242,7 +155,7 @@ export class App {
         this.menu.close(false);
         this.search.close(false);
       },
-      showToast: (message) => this.showToast(message),
+      showToast: (message) => this.toasts.show(message),
       onOpenLink: (uri) => {
         void this.openExternalLink(uri);
       },
@@ -250,42 +163,20 @@ export class App {
       closeWindow: () => this.closeWindow(),
     });
 
-    this.bridge = new ControlBridge({
-      version: () => this.version,
-      elevated: () => this.elevated,
-      shells: () => this.shells,
-      activeTabId: () => this.tabs.activeTabId,
-      lastShell: () => this.tabs.lastShell,
-      tabs: () => this.tabs.controlTabs(),
-      defaultLaunch: () => this.tabs.defaultLaunch(),
-      hasShell: (launch) => Boolean(findShell(this.shells, launch)),
-      openTab: (launch, updateLastShell) => this.tabs.openTab(launch, updateLastShell),
-      closeTab: (id) => {
-        void this.tabs.closeTab(id);
-      },
-      activateTab: (id) => this.tabs.activateTab(id, false),
-      terminalText: (tabId, maxLines) => {
-        const tab = this.tabs.getTab(tabId);
-        if (!tab) {
-          throw new Error(`Tab not found: ${tabId}`);
-        }
-        return this.tabs.terminalText(tab, maxLines);
-      },
-      sendText: (tabId, text, appendNewline) => {
-        const tab = this.tabs.getTab(tabId);
-        if (!tab) {
-          throw new Error(`Tab not found: ${tabId}`);
-        }
-        return this.tabs.sendText(tab, text, appendNewline);
-      },
-      selection: () => this.tabs.activeSelection(),
-      toasts: () =>
-        Array.from(this.el.toastStack.querySelectorAll<HTMLElement>(".toast-text")).map(
-          (node) => node.textContent ?? "",
-        ),
-      search: this.search,
-      menu: this.menu,
-    });
+    this.launcher = new WindowLauncher((message, kind) => this.toasts.show(message, kind));
+    this.clipboard = new ClipboardActions(this.tabs, api, (message) => this.toasts.show(message));
+
+    this.bridge = new ControlBridge(
+      createControlHost({
+        version: () => this.version,
+        elevated: () => this.elevated,
+        shells: () => this.shells,
+        tabs: this.tabs,
+        toasts: () => this.toasts.texts(),
+        search: this.search,
+        menu: this.menu,
+      }),
+    );
 
     this.tabStrip.bind();
     this.menu.bind();
@@ -297,11 +188,15 @@ export class App {
     this.el.newTabBtn.addEventListener("click", () => this.tabs.openDefaultTab());
     this.el.menuBtn.addEventListener("click", () => this.menu.toggle());
     this.el.adminSlot.addEventListener("click", (event) => {
-      if ((event.target as HTMLElement | null)?.closest("#admin-btn")) {
-        const launch = this.tabs.activeTab()?.launch ?? this.tabs.lastShell;
-        if (launch) {
-          void this.elevateLaunch(launch);
-        }
+      const target = event.target as HTMLElement | null;
+      const launch = this.tabs.activeTab()?.launch ?? this.tabs.lastShell;
+      if (!launch) {
+        return;
+      }
+      if (target?.closest("#admin-btn")) {
+        void this.launcher.elevate(launch);
+      } else if (target?.closest("#standard-btn")) {
+        void this.launcher.deelevate(launch);
       }
     });
 
@@ -344,7 +239,7 @@ export class App {
   }
 
   // ---------------------------------------------------------------------------
-  // Global shortcuts, context menu, clipboard, links, elevation
+  // Global shortcuts, context menu, links
   // ---------------------------------------------------------------------------
 
   private readonly onGlobalKeyDown = (event: KeyboardEvent): void => {
@@ -389,10 +284,10 @@ export class App {
         this.search.toggle();
         break;
       case "copy":
-        void this.copySelection();
+        void this.clipboard.copySelection();
         break;
       case "paste":
-        void this.pasteClipboard();
+        void this.clipboard.pasteClipboard();
         break;
     }
   };
@@ -423,9 +318,9 @@ export class App {
     const tab = pane?.dataset.tabId ? this.tabs.getTab(pane.dataset.tabId) : undefined;
     if (tab && tab.id === this.tabs.activeTabId) {
       if (tab.view.hasSelection()) {
-        void this.copySelection();
+        void this.clipboard.copySelection();
       } else if (tab.state !== "exited") {
-        void this.pasteClipboard();
+        void this.clipboard.pasteClipboard();
       }
     }
   };
@@ -434,79 +329,29 @@ export class App {
     this.destroy();
   };
 
-  private async copySelection(): Promise<void> {
-    const text = this.tabs.activeTab()?.view.getSelection() ?? "";
-    if (!text) {
-      return;
-    }
-    try {
-      await api.clipboardWriteText(text);
-    } catch (error) {
-      this.showToast(errorMessage(error));
-    }
-  }
-
-  private async pasteClipboard(): Promise<void> {
-    const tab = this.tabs.activeTab();
-    if (!tab || tab.state === "exited") {
-      return;
-    }
-    try {
-      const text = await api.clipboardReadText();
-      if (!text) {
-        return;
-      }
-      // Only paste if the same tab is still active and alive after the await.
-      const current = this.tabs.activeTab();
-      if (!current || current.id !== tab.id || current.state === "exited") {
-        return;
-      }
-      tab.view.paste(text);
-      tab.view.focus();
-    } catch (error) {
-      this.showToast(errorMessage(error));
-    }
-  }
-
   private async openExternalLink(uri: string): Promise<void> {
     try {
       await api.openExternalUrl(uri);
     } catch (error) {
-      this.showToast(errorMessage(error));
-    }
-  }
-
-  private async elevateLaunch(launch: ShellLaunch): Promise<void> {
-    if (this.elevating) {
-      return;
-    }
-    this.elevating = true;
-    try {
-      await api.elevateShell(launch.shellId, launch.wslDistro);
-      this.showToast("Opened a new administrator window.", "success");
-    } catch (error) {
-      const message = errorMessage(error);
-      this.showToast(message, /cancel/i.test(message) ? "info" : "error");
-    } finally {
-      this.elevating = false;
+      this.toasts.show(errorMessage(error));
     }
   }
 
   // ---------------------------------------------------------------------------
-  // Window controls, toasts, cleanup
+  // Window controls and cleanup
   // ---------------------------------------------------------------------------
 
   private async closeWindow(): Promise<void> {
     try {
       await this.win.close();
     } catch (error) {
-      this.showToast(`Could not close the window: ${errorMessage(error)}`);
+      this.toasts.show(`Could not close the window: ${errorMessage(error)}`);
     }
   }
 
   private runWindowAction(action: Promise<void>): void {
     void action.catch((error: unknown) => {
-      this.showToast(`Window action failed: ${errorMessage(error)}`);
+      this.toasts.show(`Window action failed: ${errorMessage(error)}`);
     });
   }
 
@@ -522,47 +367,6 @@ export class App {
     const label = maximized ? "Restore" : "Maximize";
     this.el.maxBtn.setAttribute("aria-label", label);
     this.el.maxBtn.title = label;
-  }
-
-  private showToast(message: string, kind: ToastKind = "error"): void {
-    while (this.el.toastStack.children.length >= 3) {
-      const first = this.el.toastStack.firstElementChild as HTMLElement | null;
-      if (!first) {
-        break;
-      }
-      this.removeToast(first);
-    }
-
-    const toast = document.createElement("div");
-    toast.className = `toast toast-${kind}`;
-    toast.setAttribute("role", kind === "error" ? "alert" : "status");
-    const icon = kind === "error" ? icons.alert : kind === "success" ? icons.check : icons.info;
-    toast.append(iconSpan("toast-icon", icon));
-    const text = document.createElement("span");
-    text.className = "toast-text";
-    text.textContent = message;
-    toast.append(text);
-    const dismiss = document.createElement("button");
-    dismiss.type = "button";
-    dismiss.className = "toast-dismiss";
-    dismiss.setAttribute("aria-label", "Dismiss notification");
-    dismiss.title = "Dismiss";
-    dismiss.innerHTML = icons.closeSmall;
-    dismiss.addEventListener("click", () => this.removeToast(toast));
-    toast.append(dismiss);
-
-    this.el.toastStack.append(toast);
-    const timer = window.setTimeout(() => this.removeToast(toast), kind === "error" ? 6500 : 4200);
-    this.toastTimers.set(toast, timer);
-  }
-
-  private removeToast(toast: HTMLElement): void {
-    const timer = this.toastTimers.get(toast);
-    if (timer !== undefined) {
-      window.clearTimeout(timer);
-      this.toastTimers.delete(toast);
-    }
-    toast.remove();
   }
 
   private destroy(): void {
@@ -590,9 +394,6 @@ export class App {
     this.tabStrip.destroy();
     this.tabs.destroy();
     this.bridge?.destroy();
-    for (const timer of this.toastTimers.values()) {
-      window.clearTimeout(timer);
-    }
-    this.toastTimers.clear();
+    this.toasts.destroy();
   }
 }

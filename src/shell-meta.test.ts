@@ -1,37 +1,12 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
-import type { ShellInfo } from "./api";
 import { defaultLaunch, findShell, launchForShell, titleForShell } from "./shell-meta";
-
-const powershell: ShellInfo = {
-  id: "powershell",
-  kind: "powershell",
-  label: "PowerShell",
-  detail: "pwsh.exe",
-  wslDistro: null,
-};
-const cmd: ShellInfo = {
-  id: "cmd",
-  kind: "cmd",
-  label: "Command Prompt",
-  detail: "cmd.exe",
-  wslDistro: null,
-};
-const wslDefault: ShellInfo = {
-  id: "wsl",
-  kind: "wsl",
-  label: "WSL",
-  detail: "Default distribution",
-  wslDistro: null,
-};
-const ubuntu: ShellInfo = {
-  id: "wsl:Ubuntu",
-  kind: "wsl",
-  label: "Ubuntu",
-  detail: "WSL distribution",
-  wslDistro: "Ubuntu",
-};
-const shells = [powershell, cmd, wslDefault, ubuntu];
+import {
+  cmdShell as cmd,
+  testShells as shells,
+  ubuntuShell as ubuntu,
+  wslDefaultShell as wslDefault,
+} from "./test-fixtures";
 
 describe("shell-meta", () => {
   it("builds launch requests straight from catalog entries", () => {

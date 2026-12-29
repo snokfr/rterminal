@@ -1,12 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import type { ShellInfo } from "./api";
 import { ShellMenu } from "./menu";
-
-const shells: ShellInfo[] = [
-  { id: "powershell", kind: "powershell", label: "PowerShell", detail: "pwsh.exe", wslDistro: null },
-  { id: "cmd", kind: "cmd", label: "Command Prompt", detail: "cmd.exe", wslDistro: null },
-  { id: "wsl:Ubuntu", kind: "wsl", label: "Ubuntu", detail: "WSL distribution", wslDistro: "Ubuntu" },
-];
+import { menuShells as shells } from "./test-fixtures";
 
 function setup(elevated = false) {
   document.body.innerHTML = `<button id="btn"></button><div id="menu" hidden></div>`;
@@ -37,7 +31,7 @@ describe("ShellMenu", () => {
     expect(items[0].dataset.shellId).toBe("powershell");
     expect(items[0].dataset.action).toBe("new-tab");
     expect(items[3].dataset.action).toBe("elevate");
-    expect(h.el.menu.textContent).toContain("Standard user");
+    expect(h.el.menu.textContent).toContain("No admin rights");
     expect(h.el.menu.textContent).toContain("Run as administrator");
 
     const state = h.menu.state();
@@ -53,7 +47,7 @@ describe("ShellMenu", () => {
     });
 
     h.menu.pick({ shellId: "cmd", wslDistro: null, action: "new-tab" });
-    expect(h.onSelectShell).toHaveBeenCalledWith(shells[1], false);
+    expect(h.onSelectShell).toHaveBeenCalledWith(shells[1], "new-tab");
     expect(h.menu.isOpen()).toBe(false);
     expect(h.menu.state()).toEqual({ open: false, items: [] });
   });
@@ -62,18 +56,37 @@ describe("ShellMenu", () => {
     const h = setup(false);
     h.menu.open();
     h.menu.pick({ shellId: "wsl:Ubuntu", wslDistro: "Ubuntu", action: "elevate" });
-    expect(h.onSelectShell).toHaveBeenCalledWith(shells[2], true);
+    expect(h.onSelectShell).toHaveBeenCalledWith(shells[2], "elevate");
   });
 
-  it("hides elevated entries when the window is already elevated", () => {
+  it("offers runas non-elevated windows when the window is already elevated", () => {
     const h = setup(true);
     h.menu.open();
     const items = h.el.menu.querySelectorAll<HTMLButtonElement>(".menu-item");
-    expect(items).toHaveLength(3);
-    expect(Array.from(items).every((item) => item.dataset.action === "new-tab")).toBe(true);
+    expect(items).toHaveLength(6);
+    expect(items[0].dataset.action).toBe("new-tab");
+    expect(items[3].dataset.action).toBe("deelevate");
+    expect(items[3].dataset.shellId).toBe("powershell");
+    expect(items[5].dataset.action).toBe("deelevate");
     expect(h.el.menu.textContent).toContain("Administrator");
     expect(h.el.menu.textContent).toContain("New tabs open as administrator");
+    expect(h.el.menu.textContent).toContain("Run without admin rights");
+    expect(h.el.menu.textContent).toContain("runas");
     expect(h.el.menu.textContent).not.toContain("Run as administrator");
+
+    const state = h.menu.state();
+    expect(state.items).toHaveLength(6);
+    expect(state.items[4]).toMatchObject({
+      index: 4,
+      shellId: "cmd",
+      wslDistro: null,
+      action: "deelevate",
+      label: "Command Prompt",
+    });
+
+    h.menu.pick({ shellId: "cmd", wslDistro: null, action: "deelevate" });
+    expect(h.onSelectShell).toHaveBeenCalledWith(shells[1], "deelevate");
+    expect(h.menu.isOpen()).toBe(false);
   });
 
   it("rejects picking before opening or with a missing item", () => {
@@ -92,7 +105,7 @@ describe("ShellMenu", () => {
     h.menu.open();
     const cmdItem = h.el.menu.querySelector<HTMLButtonElement>('[data-shell-id="cmd"]')!;
     cmdItem.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    expect(h.onSelectShell).toHaveBeenCalledWith(shells[1], false);
+    expect(h.onSelectShell).toHaveBeenCalledWith(shells[1], "new-tab");
     expect(h.menu.isOpen()).toBe(false);
 
     h.menu.toggle();

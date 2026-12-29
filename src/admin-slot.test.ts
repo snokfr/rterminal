@@ -1,12 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { renderAdminSlot } from "./admin-slot";
-import type { ShellInfo } from "./api";
-
-const shells: ShellInfo[] = [
-  { id: "powershell", kind: "powershell", label: "PowerShell", detail: "pwsh.exe", wslDistro: null },
-  { id: "cmd", kind: "cmd", label: "Command Prompt", detail: "cmd.exe", wslDistro: null },
-  { id: "wsl:Ubuntu", kind: "wsl", label: "Ubuntu", detail: "WSL distribution", wslDistro: "Ubuntu" },
-];
+import { menuShells as shells } from "./test-fixtures";
 
 function setup(): HTMLElement {
   const container = document.createElement("div");
@@ -15,7 +9,7 @@ function setup(): HTMLElement {
 }
 
 describe("renderAdminSlot", () => {
-  it("shows the Administrator badge with no Admin button when elevated", () => {
+  it("shows the Administrator badge and a Standard button when elevated", () => {
     const container = setup();
     renderAdminSlot(container, true, shells, { shellId: "cmd", wslDistro: null });
     const badge = container.querySelector<HTMLElement>(".admin-badge");
@@ -23,6 +17,24 @@ describe("renderAdminSlot", () => {
     expect(badge?.querySelector(".icon")).not.toBeNull();
     expect(badge?.title).toContain("administrator rights");
     expect(container.querySelector("#admin-btn")).toBeNull();
+
+    const standard = container.querySelector<HTMLButtonElement>("#standard-btn");
+    expect(standard?.textContent).toContain("No admin");
+    expect(standard?.title).toBe(
+      "Open a new window without administrator rights with Command Prompt (runas)",
+    );
+    expect(standard?.getAttribute("aria-label")).toBe(
+      "Open a new window without administrator rights with Command Prompt",
+    );
+    expect(standard?.querySelector(".icon")).not.toBeNull();
+  });
+
+  it("names the active WSL distro on the Standard button", () => {
+    const container = setup();
+    renderAdminSlot(container, true, shells, { shellId: "wsl", wslDistro: "Ubuntu" });
+    expect(container.querySelector<HTMLButtonElement>("#standard-btn")?.title).toBe(
+      "Open a new window without administrator rights with WSL · Ubuntu (runas)",
+    );
   });
 
   it("shows the Admin button for a standard user with the active shell title", () => {

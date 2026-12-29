@@ -436,6 +436,7 @@ svg {
   display: flex;
   flex: none;
   align-items: center;
+  gap: 7px;
   height: 100%;
   margin: 0 4px 0 2px;
 }
@@ -497,6 +498,26 @@ svg {
 
 .admin-badge .icon {
   color: var(--amber);
+}
+
+.admin-btn.is-standard {
+  color: #bfe9f2;
+  background: rgba(61, 220, 247, 0.06);
+  border-color: rgba(61, 220, 247, 0.25);
+}
+
+.admin-btn.is-standard .icon {
+  color: var(--accent);
+}
+
+.admin-btn.is-standard:hover {
+  color: #e6fbff;
+  background: rgba(61, 220, 247, 0.13);
+  border-color: rgba(61, 220, 247, 0.45);
+}
+
+.admin-btn.is-standard:focus-visible {
+  outline-color: var(--accent);
 }
 
 .window-controls {
@@ -758,6 +779,14 @@ svg {
 
 .menu-heading.is-admin .icon {
   color: var(--amber);
+}
+
+.menu-heading.is-standard {
+  color: #9fdce8;
+}
+
+.menu-heading.is-standard .icon {
+  color: var(--accent);
 }
 
 .menu-heading-hint {

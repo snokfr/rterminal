@@ -2,6 +2,8 @@ mod capture;
 mod control;
 mod elevation;
 mod http;
+mod launch;
+mod links;
 mod pty;
 mod shells;
 
@@ -27,12 +29,10 @@ struct BootstrapInfo {
     control_enabled: bool,
 }
 
-/// Parse elevated-launch arguments. The `--elevated` flag is only honored when Windows
-/// reports that this process token is actually elevated.
+/// Parse launch arguments for the initial shell. `--elevated` is only honored when
+/// Windows reports that this process token is actually elevated. A standard-user
+/// relaunch (`runas /trustlevel:0x20000`) passes `--shell=` without `--elevated`.
 fn parse_launch_request(args: &[String], actually_elevated: bool) -> Option<ShellLaunch> {
-    if !actually_elevated {
-        return None;
-    }
     let mut elevated_flag = false;
     let mut shell_id: Option<String> = None;
     let mut wsl_distro: Option<String> = None;
@@ -47,7 +47,7 @@ fn parse_launch_request(args: &[String], actually_elevated: bool) -> Option<Shel
         }
     }
 
-    if !elevated_flag {
+    if elevated_flag && !actually_elevated {
         return None;
     }
     let raw_shell = shell_id?;
@@ -83,6 +83,16 @@ async fn bootstrap(
         shells: catalog,
         control_enabled: state.enabled(),
     })
+}
+
+#[tauri::command]
+fn launch_ready() {
+    elevation::signal_launch_ready();
+}
+
+#[tauri::command]
+fn launch_failed() {
+    elevation::signal_launch_failed();
 }
 
 #[tauri::command]
@@ -159,8 +169,17 @@ async fn elevate_shell(shell_id: String, wsl_distro: Option<String>) -> Result<(
 }
 
 #[tauri::command]
+async fn deelevate_shell(shell_id: String, wsl_distro: Option<String>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        elevation::deelevate_to_standard(&shell_id, wsl_distro.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Could not start the non-elevated window: {e}"))?
+}
+
+#[tauri::command]
 async fn open_external_url(url: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || elevation::open_external_url(&url))
+    tauri::async_runtime::spawn_blocking(move || links::open_external_url(&url))
         .await
         .map_err(|e| format!("Could not open the link: {e}"))?
 }
@@ -218,6 +237,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
+            launch_ready,
+            launch_failed,
             control_ready,
             control_respond,
             create_session,
@@ -225,6 +246,7 @@ pub fn run() {
             resize_session,
             close_session,
             elevate_shell,
+            deelevate_shell,
             open_external_url,
             clipboard_read_text,
             clipboard_write_text
@@ -258,9 +280,25 @@ mod tests {
     }
 
     #[test]
-    fn launch_request_requires_elevated_flag() {
+    fn launch_request_accepts_standard_relaunch_shell_args() {
         let input = args(&["rterminal.exe", "--shell=cmd"]);
-        assert_eq!(parse_launch_request(&input, true), None);
+        assert_eq!(
+            parse_launch_request(&input, false).unwrap(),
+            ShellLaunch {
+                shell_id: "cmd".to_string(),
+                wsl_distro: None
+            }
+        );
+        let input = args(&["rterminal.exe", "--shell=wsl", "--wsl-distro=Ubuntu 24.04"]);
+        assert_eq!(
+            parse_launch_request(&input, false).unwrap(),
+            ShellLaunch {
+                shell_id: "wsl:Ubuntu 24.04".to_string(),
+                wsl_distro: Some("Ubuntu 24.04".to_string())
+            }
+        );
+        let input = args(&["rterminal.exe"]);
+        assert_eq!(parse_launch_request(&input, false), None);
     }
 
     #[test]

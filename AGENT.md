@@ -7,6 +7,7 @@ rterminal is a fast, modern Windows terminal emulator. It uses a Tauri v2 deskto
 Confirmed scope (from the product owner):
 
 - **Admin launch:** `Run as administrator` starts a **new elevated rterminal window** through UAC (`runas`). The normal window stays open. The elevated window opens only the shell the user selected.
+- **Non-admin launch:** An elevated window has a `No admin` title-bar button and a `Run without admin rights` section in the shell picker. Each opens a **new restricted window** with only the selected shell through `runas.exe /trustlevel:0x20000`. This removes administrator rights without a password prompt. On some PCs (for example with UAC disabled) the token can remain high integrity, so UI text says "without administrator rights" instead of "standard user". Windows cannot mix admin and non-admin in one window, so this is a new window, not a tab in the current window.
 - **Default shell:** First tab uses `pwsh.exe` when found, else Windows PowerShell (`powershell.exe`). New tabs use the last shell picked in that window.
 - **WSL:** Shell picker shows `WSL` (default distro) and each installed distro reported by `wsl.exe -l -q`.
 - **Window:** Frameless dark window. Tabs, drag region, admin state, and window controls share one custom title bar.
@@ -24,24 +25,34 @@ Confirmed scope (from the product owner):
 - **Rust backend (`src-tauri/`)**
   - `pty.rs`: session registry, ConPTY spawn, input/resize, output batching, UTF-8 safety, child/process-tree cleanup. One session has an ID chosen by the caller, a shell spec, a PTY master/writer, a child killer, and a Windows Job Object (kill on close).
   - `shells.rs`: Windows shell discovery (PowerShell smart fallback, `cmd.exe`, WSL and distros) and command resolution. Unit-tested parsers for UTF-16 WSL output.
-  - `elevation.rs`: actual token elevation check and `ShellExecuteExW("runas")` relaunch with `--elevated --shell <id> --wsl-distro <name>`. Never labels a normal process as elevated.
+  - `launch.rs`: Windows argument quoting, standard/elevation argument builders, the `runas.exe` command line, and `--launch-event` marker parsing plus ready/failed event names for the non-admin launch handshake. Unit-tested.
+  - `elevation.rs`: effective-admin check (enabled Administrators group; handles `runas /trustlevel` tokens), `ShellExecuteExW("runas")` relaunch with `--elevated --shell <id> --wsl-distro <name>` (verifies the new process token), and `runas.exe /trustlevel:0x20000` non-admin launch with `--shell <id> [--wsl-distro <name>]`. The launch creates ready and failed named events. The child reports ready only after a healthy init and shown window, or failed after a boot error. The parent waits up to 30 seconds and returns an error for failure or timeout. Never labels a non-admin process as elevated.
+  - `links.rs`: HTTP(S) URL validation and `ShellExecuteW` open. Unit-tested.
   - `control.rs`: control API state, opt-in flags, discovery file lifecycle, accept loop, and request/response bridge to the page.
   - `http.rs`: loopback HTTP transport, request parsing, Host/Origin and bearer-token checks, routing, and 400/401/403/404/405/409/413/503 responses.
   - `capture.rs`: offscreen `PrintWindow` PNG capture and client-area window metrics (no focus changes).
-  - `lib.rs`: Tauri setup, bootstrap info, commands, window cleanup hook, and control-API state.
+  - `lib.rs`: Tauri setup, bootstrap info, commands (including `launch_ready` and `launch_failed` for the handshake), window cleanup hook, and control-API state.
   - Output flow: reader thread → bounded-burst batcher (4 ms or 48 KiB) → base64 `pty://output` event `{ id, data }`. Exit event `pty://exit` `{ id, code }` is emitted only after buffered output is flushed.
 - **Frontend (`src/`)**
-  - `main.ts`: font preload, bootstrap, app startup.
-  - `app.ts`: app shell and wiring (bootstrap, PTY listener registration, window chrome, elevation action, clipboard, links, toasts).
-  - `tabs.ts`: tab/session manager (tab state, terminal views, PTY output/exit routing, resize debouncing, close/switch lifecycle, tab snapshots).
+  - `main.ts`: font preload, fatal-error screen, and real dependencies for `bootApp`.
+  - `boot.ts`: startup sequence: init app, show/focus window, then report ready or failed to a parent window.
+  - `app.ts`: app shell and wiring (bootstrap, PTY listener registration, window chrome, global shortcuts, links, and controller binding).
+  - `shell-view.ts`: static app-shell markup and typed element lookups.
+  - `toasts.ts`: stacked, self-dismissing toast notifications and timer cleanup.
+  - `window-launch.ts`: single-flight elevated and standard window launch requests with result toasts.
+  - `clipboard-actions.ts`: copy/paste actions with async paste safety checks.
+  - `control-host.ts`: adapter from app controllers to the control bridge host interface.
+  - `tabs.ts`: tab/session manager (tab state, terminal views, PTY output/exit routing, resize debouncing, and close/switch lifecycle).
+  - `tab-input.ts`: bounded pending input buffer used while a session starts.
+  - `tab-snapshots.ts`: pure terminal-text and control-tab snapshot builders.
   - `tab-strip.ts`: tab strip rendering and pointer input.
-  - `menu.ts`: shell picker popup rendering, keyboard navigation, and item actions from catalog data.
+  - `menu.ts`: shell picker popup rendering, keyboard navigation, and item actions from catalog data (new tab, Run as administrator, Run as standard user).
   - `search.ts`: find bar, match stepping, and result counter.
   - `control-bridge.ts`: control request dispatch, validation, and gated diagnostics collector.
   - `control-args.ts`: pure control argument parsing/validation.
   - `shell-meta.ts`: catalog-driven shell lookup, launch pairs, defaults, and titles (no hardcoded fallback catalog).
   - `shortcuts.ts`: pure shortcut routing table.
-  - `admin-slot.ts`: elevated badge vs standard-user Admin button rendering.
+  - `admin-slot.ts`: elevated badge plus Standard button vs standard-user Admin button rendering.
   - `ui.ts`: icon helpers and text control sanitizing.
   - `terminal.ts`: one xterm.js instance per tab, FitAddon + WebglAddon (DOM fallback), SearchAddon, WebLinksAddon, selection/copy/paste handling.
   - `api.ts`: typed Tauri invoke wrappers, base64 decoding, event names, control bridge events.
@@ -54,8 +65,10 @@ Confirmed scope (from the product owner):
   - `create_session(id, shellId, wslDistro, cols, rows)`
   - `write_session(id, data)`, `resize_session(id, cols, rows)`, `close_session(id)`
   - `open_external_url(url)`, `clipboard_read_text()`, `clipboard_write_text(text)`
-  - `elevate_shell(shellId, wslDistro)`
+  - `elevate_shell(shellId, wslDistro)`, `deelevate_shell(shellId, wslDistro)`
   - `control_ready()`, `control_respond(requestId, ok, data, error)`
+  - `launch_ready() -> void` — signals the parent's ready event after a healthy init and shown window
+  - `launch_failed() -> void` — signals the parent's failed event after a boot error
   - Events: `pty://output`, `pty://exit`, `control://request`
 
 ### Milestones (one scoped commit each)
@@ -72,7 +85,11 @@ Confirmed scope (from the product owner):
 ### Edge Cases
 
 - UAC cancel (`ERROR_CANCELLED`) shows a clear message; no fake elevated tab appears.
-- `--elevated` CLI flag is never trusted alone; the UI reads the real Windows token elevation state.
+- `--elevated` CLI flag is never trusted alone; the UI reads the real Windows effective-admin state (enabled Administrators group).
+- `runas /trustlevel:0x20000` can leave `TokenElevation` set while disabling the Administrators group. The app must show Standard mode for such a token. `CheckTokenMembership` with a token handle needs an impersonation token (use `DuplicateToken`).
+- On a PC with UAC disabled (`EnableLUA=0`), ShellExecuteExW with `runas` from a restricted token can return a process that still lacks admin rights. Verify the new process token; terminate it and show an error when elevation fails.
+- Non-admin relaunch passes `--shell=` without `--elevated`; the child validates its own token. Windows cannot mix elevated and non-admin tabs in one process, so the non-admin window is a new window with only the selected shell.
+- The non-admin launch parent passes a random 32-hex `--launch-event=<id>` marker and creates `Local\rterminal-launch-<id>-ready` and `Local\rterminal-launch-<id>-failed` events. The child validates the marker and signals ready only after `App.init()` succeeds and `show()` succeeds, or failed when init or show fails. The parent waits up to 30 seconds on both events and reports an error for failed or timed-out startup. Unknown or malformed markers are ignored.
 - Closing a tab while it is still starting must close the newly created backend session when the create call resolves.
 - Output can beat the `create_session` response. Tab IDs are generated by the frontend and routed globally, and the terminal is open before spawn.
 - Exit events must not overtake the last output burst.
@@ -89,13 +106,18 @@ Confirmed scope (from the product owner):
 
 ### Verification
 
-- Rust unit tests (`cargo test --lib`, 31 passing): shell ID validation, shell resolution with fake PATH, WSL UTF-16 parser, UTF-8 streaming decoder, elevation arg builder, resize clamping, URL validation, output batch splitting, control flag/env rules, token shape, HTTP Host/Origin checks, exact bearer auth, request parsing, and oversized-body 413 without TCP reset.
-- Frontend tests (`npm test`, 52 passing in 8 files): shortcut routing, shell catalog lookup/defaults, control argument validation, control bridge actions/state/errors/diagnostics (jsdom), search controller, shell menu, tab strip, and admin slot for elevated and standard users.
+- Rust unit tests (`cargo test --lib`, 35 passing): shell ID validation, shell resolution with fake PATH, WSL UTF-16 parser, UTF-8 streaming decoder, elevation and standard-launch arg builders, runas command-line quoting, launch-event marker and ready/failed event names, handshake wait classification (ready, failed, timeout), resize clamping, URL validation, output batch splitting, control flag/env rules, token shape, HTTP Host/Origin checks, exact bearer auth, request parsing, and oversized-body 413 without TCP reset.
+- Frontend tests (`npm test`, 98 passing in 18 files): shortcut routing, shell catalog lookup/defaults, control argument validation, control bridge actions/state/errors/diagnostics (jsdom), search controller, shell menu (including Run without admin rights), tab strip, admin slot (Administrator badge, No admin button, Admin button), shell-view mount, toasts, window launcher, clipboard actions, control-host adapter, TabManager lifecycle/PTY buffering/resize debounce/snapshots, tab input buffer, tab snapshot builders, `bootApp` success/failure ordering, and App wiring/init/shortcuts/context menu/cleanup (jsdom with a shared mocked terminal view). Shared fixtures live in `src/test-fixtures.ts` and `src/test-terminal.ts`.
 - Frontend checks: `tsc --noEmit`, `vite build` (via `npm run build`).
 - Rust checks: `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`.
 - Tauri checks: debug build, release build, NSIS + MSI artifacts present; MSI administrative extract (`msiexec /a ... TARGETDIR=<temp>`) exits 0 and contains `PFiles/rterminal/rterminal.exe`.
 - Live control API checks (debug and release): health, state, terminal text, tabs, shortcuts, menu, search, offscreen screenshots while Chrome stays foreground, clipboard copy/paste, window resize via `SetWindowPos` with `SWP_NOACTIVATE`, minimized 409, oversized 413, auth 401/403, disabled by default, last-tab close with exit 0, and discovery removal.
-- Remaining manual checks that cannot run safely here: real UAC approve/cancel prompt, a live standard-user process, installer installation (not just MSI extract), and opening a link in the browser. Standard-user UI rendering is covered by tests; the app runs elevated on this machine and focus/UAC prompts must not disturb the user.
+- Live non-elevated launch checks (debug, with `RTERMINAL_CONTROL=1` inherited): menu `deelevate` for Command Prompt and the title-bar Standard button for PowerShell both opened a new window with only that shell. The parent reports `elevated: true`; the child reports `elevated: false`, shows Standard UI, and lists Run as administrator in its menu. From that restricted child on this UAC-disabled PC (`EnableLUA=0`), Admin returns the error toast and leaves no extra process.
+- Launch-ready handshake check (release): after `deelevate` for Command Prompt, the parent showed `Opened a new window without administrator rights.` in 2.75 seconds and the child reported `elevated: false` with one running `cmd` tab. The elevated window screenshot showed the `ADMINISTRATOR` badge and `No admin` button.
+- Link click check after the App refactor (release): typed a URL with `Write-Host`, clicked the rendered link in the background, and Chrome opened `https://www.iana.org/help/example-domains` as the selected tab (address bar and page title checked with UI Automation). The test tab was closed with `Ctrl+W`; the app stayed in the background.
+- Release files: `releases/v0.1.0/` holds the rebuilt exe, NSIS setup, MSI, notes, and `SHA256SUMS.txt`; `sha256sum -c SHA256SUMS.txt` passes.
+- Live link check: a background click on the terminal link opened `https://www.iana.org/help/example-domains` in Chrome; the test tab was closed and the app stayed in the background.
+- Remaining manual checks that cannot be proven here: real UAC approve/cancel prompt (this PC has UAC disabled, `EnableLUA=0`), a true UAC split-token standard-user process on a UAC-enabled account, and full installer installation (not just MSI extract).
 
 ## 2b. Control API (opt-in, no MCP server)
 
@@ -118,7 +140,7 @@ Confirmed scope (from the product owner):
 - Gate the app on Windows; ConPTY requires Windows 10 1809+ with a supported conhost.
 - A child process inherits the token of rterminal.exe. Therefore a shell is elevated only when the whole rterminal process is elevated. UAC cannot elevate one process in place; we launch a new elevated instance with `ShellExecuteExW` and verb `runas`.
 - `ShellExecuteExW` returns false with `ERROR_CANCELLED` (1223) when the user declines UAC. Close the returned process handle after success.
-- Check `TokenElevation` with `GetTokenInformation`; do not infer elevation from arguments.
+- Check effective admin rights through the enabled Administrators group (`CheckTokenMembership`); do not rely on `TokenElevation` alone (`runas /trustlevel` can leave it set) and never infer elevation from arguments.
 - `wsl.exe` prints distro names as UTF-16LE (NUL bytes between ASCII chars). Decode accordingly and strip whitespace/BOM.
 - GUI-subsystem helper subprocesses (`wsl.exe -l -q`) use `CREATE_NO_WINDOW` to avoid console flashes.
 - Child shells can spawn grandchildren. Use a per-session Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` plus `TerminateJobObject` / child kill on close, and close all sessions when the window is destroyed.
@@ -141,11 +163,14 @@ Confirmed scope (from the product owner):
 - `src-tauri/src/http.rs` — HTTP parsing, auth, routing, status codes.
 - `src-tauri/src/capture.rs` — offscreen PrintWindow PNG capture.
 - `src-tauri/src/pty.rs` — PTY session manager and output batching.
-- `src-tauri/src/shells.rs` — shell catalog and launch args.
-- `src-tauri/src/elevation.rs` — UAC launch and token check.
+- `src-tauri/src/shells.rs` — shell catalog and command resolution.
+- `src-tauri/src/launch.rs` — launch arguments, quoting, and runas command line.
+- `src-tauri/src/elevation.rs` — UAC/standard launch and effective-admin check.
+- `src-tauri/src/links.rs` — external link validation and opening.
 - `src-tauri/tauri.conf.json` — window, bundle, and build configuration.
 - `src-tauri/capabilities/default.json` — window/event permissions.
-- `src/app.ts`, `src/tabs.ts`, `src/tab-strip.ts`, `src/menu.ts`, `src/search.ts`, `src/control-bridge.ts`, `src/control-args.ts`, `src/shell-meta.ts`, `src/shortcuts.ts`, `src/admin-slot.ts`, `src/ui.ts`, `src/terminal.ts`, `src/api.ts`, `src/styles.css` — frontend and tests (`src/*.test.ts`).
+- `src/main.ts`, `src/boot.ts`, `src/app.ts`, `src/shell-view.ts`, `src/toasts.ts`, `src/window-launch.ts`, `src/clipboard-actions.ts`, `src/control-host.ts`, `src/tabs.ts`, `src/tab-input.ts`, `src/tab-snapshots.ts`, `src/tab-strip.ts`, `src/menu.ts`, `src/search.ts`, `src/control-bridge.ts`, `src/control-args.ts`, `src/shell-meta.ts`, `src/shortcuts.ts`, `src/admin-slot.ts`, `src/ui.ts`, `src/terminal.ts`, `src/api.ts`, `src/styles.css` — frontend and tests (`src/*.test.ts`), with shared fixtures in `src/test-fixtures.ts` and `src/test-terminal.ts`.
+- `releases/` — release index and versioned release files (`releases/v0.1.0/`).
 - `vitest.config.ts` — frontend test configuration (jsdom).
 - `src/assets/fonts/` — bundled JetBrains Mono and license.
 - `tools/rtctl.py` — standard-library client for the control API.
@@ -160,12 +185,18 @@ Confirmed scope (from the product owner):
 - [x] Fixed terminal rendering: imported `@xterm/xterm/css/xterm.css`, fixed title bar icon markup, enabled proposed API for search decorations, and kept WebView2 painting while covered.
 - [x] Control API (loopback HTTP, opt-in) with offscreen screenshots and `tools/rtctl.py`. Verified state, input, tabs, shortcuts, menu, search, screenshots, auth (401/403), disabled-by-default, and last-tab clean close. 26 Rust unit tests pass; TypeScript/Vite build passes.
 - [x] Release build (`npx tauri build`): `src-tauri/target/release/rterminal.exe`, `src-tauri/target/release/bundle/nsis/rterminal_0.1.0_x64-setup.exe`, `src-tauri/target/release/bundle/msi/rterminal_0.1.0_x64_en-US.msi`. Release exe smoke-tested through the control API (PowerShell I/O, offscreen PNG, WSL-missing tab, last-tab close with exit code 0, discovery file removed).
-- [x] Final audit performed once. Fixed findings: minimized screenshot returns 409 instead of a tiny PNG; oversized bodies are drained and return 413 JSON; diagnostics console wrapper only installs when `--control` is active; exited PTY sessions are pruned from the manager after the exit event so ConPTY handles are released.
+- [x] First audit performed. Fixed findings: minimized screenshot returns 409 instead of a tiny PNG; oversized bodies are drained and return 413 JSON; diagnostics console wrapper only installs when `--control` is active; exited PTY sessions are pruned from the manager after the exit event so ConPTY handles are released.
+- [x] Second audit performed at user request. Scores: SPEC 8, DESIGN 6, CORRECTNESS 6, QUALITY 7. Fixed actionable findings: moved launch arguments/quoting into `launch.rs` and link validation/opening into `links.rs`; corrected token notes in `AGENT.md`; live-tested Standard launch from a space-containing path; rebuilt release bundles. Remaining gaps need a UAC-enabled/installed machine or a true medium-integrity token.
 - [x] Audit gap pass: split `src/app.ts` (1901 lines) into app shell + `tabs.ts`, `tab-strip.ts`, `menu.ts`, `search.ts`, `control-bridge.ts`, `control-args.ts`, `shell-meta.ts`, `shortcuts.ts`, `admin-slot.ts`, and `ui.ts`; split `src-tauri/src/control.rs` into `control.rs`, `http.rs`, and `capture.rs`; removed hardcoded frontend shell fallbacks; removed unused `Tab.host`.
 - [x] Frontend test suite added: Vitest + jsdom, 52 tests in 8 files (`npm test`). Rust tests grown to 31.
 - [x] Live verification added: clipboard copy/paste (`Ctrl+Shift+C`, plain `Ctrl+C` only with selection, `Ctrl+Shift+V`), physical resize via `SetWindowPos` with `SWP_NOACTIVATE` (cols/rows and sent sizes follow), MSI administrative extract exits 0 with `PFiles/rterminal/rterminal.exe`.
 - [x] Final rebuilt release bundles: `src-tauri/target/release/rterminal.exe`, `src-tauri/target/release/bundle/nsis/rterminal_0.1.0_x64-setup.exe`, `src-tauri/target/release/bundle/msi/rterminal_0.1.0_x64_en-US.msi`. (Release payload re-extract and launch verified after rebuild.)
-- [ ] Remaining manual checks: real UAC approve/cancel prompt, live standard-user process (Admin button/DOM and non-elevated menu are covered by tests), full installer install, and opening a link in the browser. This machine runs elevated, tool policy blocks privilege wrappers such as `runas`, and UAC/focus prompts must not disturb the user.
+- [x] Link click verified live: background click opened the IANA page in Chrome; test tab closed.
+- [x] Non-elevated launch from elevated windows: Standard title-bar button and Run as standard user shell-picker section use `runas.exe /trustlevel:0x20000`; effective-admin check uses enabled Administrators group; elevation launch verifies the new process token. Debug live checks passed; release bundles rebuilt.
+- [x] Second audit-gap pass: split the rest of the app shell into `shell-view.ts`, `toasts.ts`, `window-launch.ts`, `clipboard-actions.ts`, and `control-host.ts` (`app.ts` 619 → 399 lines); added a per-launch named-event handshake so non-admin launches report startup failure instead of a false success; added 30 frontend tests (83 total in 14 files) and one Rust test (34 total); shared fixtures added; debug handshake live check passed.
+- [x] Third audit at user request: SPEC 7, DESIGN 7, CORRECTNESS 7, QUALITY 8. Fixed findings: startup now signals ready only after a healthy init and shown window, else signals failed (`boot.ts`, `launch_failed`, ready/failed events, 30 s timeout, RAII handle cleanup); split `TabManager` helpers into `tab-input.ts` and `tab-snapshots.ts`; added tests for App wiring, boot ordering, tab input/snapshots, and handshake wait classification (98 frontend tests in 18 files, 35 Rust tests); shared terminal mock; UI wording changed to `No admin` / `Run without admin rights` because the runas token can stay high integrity.
+- [x] Release publication files: `releases/` index and `releases/v0.1.0/` with binaries, notes, and checksums; GitHub repository and v0.1.0 release.
+- [ ] Remaining manual checks: real UAC approve/cancel prompt (UAC is disabled on this PC, `EnableLUA=0`), true UAC split-token standard-user process, and full installer installation.
 
 ## 7. Troubleshooting Lessons
 
@@ -184,3 +215,6 @@ Confirmed scope (from the product owner):
 - The emitter thread removes an exited session from `PtyManager.sessions` after emitting `pty://exit` and closes its handles. The tab stays open with final output, but ConPTY resources are released. `close_session` remains idempotent for already-pruned sessions.
 - `console.warn`/`console.error` and window error hooks are wrapped only when `--control` is active; normal launches keep clean console behavior.
 - `rtctl.py shot` prints `Screenshot failed (HTTP 409): ...` when the window is minimized.
+- `runas /trustlevel:0x20000` disables the Administrators group but can leave `TokenElevation` and High integrity set. Check the enabled Administrators group with `CheckTokenMembership`; when passing a non-NULL handle it must be an impersonation token (duplicate with `DuplicateToken`).
+- Background control API runs need only one reachable instance or `--pid`; a de-elevated child inherits `RTERMINAL_CONTROL=1` from a parent launched with it, so pass `--pid` to `rtctl.py` when two windows exist.
+- Debug builds use the console subsystem, so `runas`-spawned debug windows show an extra console window; release builds use the Windows subsystem and do not.

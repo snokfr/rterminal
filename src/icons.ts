@@ -18,6 +18,11 @@ export const icons = {
     1.45,
   ),
 
+  user: stroke(
+    `<circle cx="8" cy="5" r="2.5"/><path d="M3.3 13.2c.35-2.45 2.2-4 4.7-4s4.35 1.55 4.7 4"/>`,
+    1.4,
+  ),
+
   closeSmall: stroke(`<path d="m4.3 4.3 7.4 7.4M11.7 4.3l-7.4 7.4"/>`, 1.4),
 
   minimize: stroke(`<path d="M3.2 8h9.6"/>`, 1.4),
