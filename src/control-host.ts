@@ -8,33 +8,16 @@ import { findShell } from "./shell-meta";
 import { controlTabSnapshots, terminalTextSnapshot } from "./tab-snapshots";
 import type { TabManager } from "./tabs";
 
-/** Tab operations the control host needs from the tab manager. */
-export type ControlTabSource = Pick<
-  TabManager,
-  | "activeTabId"
-  | "lastShell"
-  | "allTabs"
-  | "defaultLaunch"
-  | "openTab"
-  | "closeTab"
-  | "activateTab"
-  | "getTab"
-  | "sendText"
-  | "activeSelection"
->;
-
-export interface ControlHostSources {
+/** Build the control bridge's host adapter directly from app controllers. */
+export function createControlHost(sources: {
   version(): string;
   elevated(): boolean;
   shells(): readonly ShellInfo[];
-  tabs: ControlTabSource;
+  tabs: TabManager;
   toasts(): string[];
   search: ControlSearchTarget;
   menu: ControlMenuTarget;
-}
-
-/** Build the control bridge's host adapter from app controllers. */
-export function createControlHost(sources: ControlHostSources): ControlHost {
+}): ControlHost {
   return {
     version: () => sources.version(),
     elevated: () => sources.elevated(),

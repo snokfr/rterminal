@@ -7,28 +7,9 @@ import {
   type ControlMenuItemInfo,
   type ControlTabInfo,
 } from "./control-bridge";
-import { testShells as shells } from "./test-fixtures";
+import { controlTabInfo, testShells as shells } from "./test-fixtures";
 
-function tab(overrides: Partial<ControlTabInfo> = {}): ControlTabInfo {
-  return {
-    id: "t1",
-    title: "PowerShell",
-    shellId: "powershell",
-    shellKind: "powershell",
-    shellLabel: "PowerShell",
-    shellDetail: "pwsh.exe",
-    wslDistro: null,
-    state: "running",
-    exitCode: null,
-    active: false,
-    cols: 80,
-    rows: 24,
-    sentCols: 80,
-    sentRows: 24,
-    hasSelection: false,
-    ...overrides,
-  };
-}
+const tab = controlTabInfo;
 
 function setup() {
   const state: {

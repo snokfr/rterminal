@@ -1,11 +1,16 @@
+//! Elevated and no-admin window launches, with a ready/failed startup handshake.
+
 use crate::{launch, shells};
 use std::path::Path;
+
+pub use crate::token::{ensure_standard_integrity, integrity_label, is_elevated};
 
 pub const CANCELLED_MESSAGE: &str = "UAC prompt was cancelled. No elevated window was opened.";
 
 #[cfg(windows)]
 mod win {
     use super::*;
+    use crate::token;
     use std::ffi::OsStr;
     use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
@@ -15,27 +20,23 @@ mod win {
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_CANCELLED, HANDLE, WAIT_OBJECT_0,
     };
-    use windows_sys::Win32::Security::{
-        AllocateAndInitializeSid, CheckTokenMembership, DuplicateToken, FreeSid,
-        SecurityImpersonation, SECURITY_NT_AUTHORITY, TOKEN_DUPLICATE, TOKEN_QUERY,
-    };
     use windows_sys::Win32::System::Threading::{
-        CreateEventW, OpenEventW, OpenProcessToken, SetEvent, TerminateProcess,
-        WaitForMultipleObjects, EVENT_MODIFY_STATE,
+        CreateEventW, OpenEventW, SetEvent, TerminateProcess, WaitForMultipleObjects,
+        EVENT_MODIFY_STATE,
     };
     use windows_sys::Win32::UI::Shell::{
         ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-    const SECURITY_BUILTIN_DOMAIN_RID: u32 = 0x0000_0020;
-    const DOMAIN_ALIAS_RID_ADMINS: u32 = 0x0000_0220;
-
     const LAUNCH_FAILED_MESSAGE: &str =
         "The new window without administrator rights could not start.";
-    const LAUNCH_TIMEOUT_MESSAGE: &str =
-        "The new window without administrator rights did not report that it started in time.";
+    const LAUNCH_TIMEOUT_MESSAGE: &str = "The new window without administrator rights did not report that it started in time. It may still open.";
+    const LATE_READY_MESSAGE: &str = "The new window finished starting after a delay.";
+    const LATE_FAILED_MESSAGE: &str =
+        "The new window without administrator rights could not start.";
     const LAUNCH_READY_TIMEOUT_MS: u32 = 30_000;
+    const LATE_WATCH_TIMEOUT_MS: u32 = 120_000;
 
     fn wide_null(value: &OsStr) -> Vec<u16> {
         value.encode_wide().chain(std::iter::once(0)).collect()
@@ -43,6 +44,9 @@ mod win {
 
     /// Close a Win32 handle when it leaves scope, including every error path.
     struct OwnedHandle(HANDLE);
+
+    // A kernel event handle can be waited on from another thread.
+    unsafe impl Send for OwnedHandle {}
 
     impl OwnedHandle {
         fn create_event(name: &str) -> Self {
@@ -53,6 +57,10 @@ mod win {
         fn open_event(name: &str) -> Self {
             let wide = wide_null(OsStr::new(name));
             Self(unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, wide.as_ptr()) })
+        }
+
+        fn raw(&self) -> HANDLE {
+            self.0
         }
 
         fn is_valid(&self) -> bool {
@@ -80,59 +88,21 @@ mod win {
         }
     }
 
-    /// Check whether a token has an enabled Administrators group.
-    ///
-    /// Pass NULL to check the calling thread's effective token, or an impersonation
-    /// token. This is the source of truth for the admin badge. It deliberately does not
-    /// use `TokenElevation`: `runas /trustlevel:0x20000` can leave TokenElevation set on
-    /// some Windows builds while disabling the Administrators group. That token has no
-    /// administrator rights, so the window must show no-admin mode.
-    fn token_has_effective_admin(token: HANDLE) -> bool {
-        unsafe {
-            let mut admins_sid = ptr::null_mut();
-            if AllocateAndInitializeSid(
-                &SECURITY_NT_AUTHORITY,
-                2,
-                SECURITY_BUILTIN_DOMAIN_RID,
-                DOMAIN_ALIAS_RID_ADMINS,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                &mut admins_sid,
-            ) == 0
-            {
-                return false;
-            }
-            let mut is_member = 0;
-            let ok = CheckTokenMembership(token, admins_sid, &mut is_member);
-            FreeSid(admins_sid);
-            ok != 0 && is_member != 0
+    fn elevation_error(code: u32) -> String {
+        if code == ERROR_CANCELLED {
+            CANCELLED_MESSAGE.to_string()
+        } else {
+            format!("Windows could not open the elevated window (error {code}).")
         }
     }
 
-    pub fn is_elevated() -> bool {
-        token_has_effective_admin(ptr::null_mut())
-    }
-
-    fn process_has_effective_admin(process: HANDLE) -> bool {
-        unsafe {
-            let mut token: HANDLE = ptr::null_mut();
-            if OpenProcessToken(process, TOKEN_QUERY | TOKEN_DUPLICATE, &mut token) == 0 {
-                return false;
-            }
-            // CheckTokenMembership needs an impersonation token when a handle is given.
-            let mut impersonation: HANDLE = ptr::null_mut();
-            let duplicated = DuplicateToken(token, SecurityImpersonation, &mut impersonation);
-            CloseHandle(token);
-            if duplicated == 0 {
-                return false;
-            }
-            let effective = token_has_effective_admin(impersonation);
-            CloseHandle(impersonation);
-            effective
+    fn late_outcome_message(waited: u32) -> Option<&'static str> {
+        if waited == WAIT_OBJECT_0 {
+            Some(LATE_READY_MESSAGE)
+        } else if waited == WAIT_OBJECT_0 + 1 {
+            Some(LATE_FAILED_MESSAGE)
+        } else {
+            None
         }
     }
 
@@ -152,18 +122,12 @@ mod win {
             info.nShow = SW_SHOWNORMAL;
 
             if ShellExecuteExW(&mut info) == 0 {
-                let code = GetLastError();
-                if code == ERROR_CANCELLED {
-                    return Err(CANCELLED_MESSAGE.to_string());
-                }
-                return Err(format!(
-                    "Windows could not open the elevated window (error {code})."
-                ));
+                return Err(elevation_error(GetLastError()));
             }
             if !info.hProcess.is_null() {
                 // On a PC with UAC disabled, the runas verb can return a process that
                 // still has no administrator rights. Do not present that as success.
-                if !process_has_effective_admin(info.hProcess) {
+                if !token::process_has_effective_admin(info.hProcess) {
                     TerminateProcess(info.hProcess, 1);
                     CloseHandle(info.hProcess);
                     return Err(
@@ -178,9 +142,14 @@ mod win {
     }
 
     /// Start a new non-admin rterminal window through `runas.exe /trustlevel:0x20000`.
-    /// This removes administrator rights without a password prompt. The child signals a
-    /// per-launch ready or failed event; a timeout or early exit is reported as an error.
-    pub fn runas_standard(executable: &Path, parameters: &str) -> Result<(), String> {
+    /// This removes administrator rights without a password prompt. The child lowers
+    /// its token to Medium and signals a per-launch ready or failed event. If startup
+    /// takes longer than the wait, a watcher reports a late ready or failed outcome.
+    pub fn runas_standard(
+        executable: &Path,
+        parameters: &str,
+        app: &tauri::AppHandle,
+    ) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         use std::process::{Command, Stdio};
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -242,6 +211,24 @@ mod win {
                 LAUNCH_READY_TIMEOUT_MS,
             )
         };
+        if waited == 258 {
+            // WAIT_TIMEOUT: keep watching briefly so a very slow WebView2 startup
+            // can still tell the parent window that the child opened or failed.
+            let app = app.clone();
+            let _ = std::thread::Builder::new()
+                .name("rt-launch-watch".to_string())
+                .spawn(move || {
+                    let handles = [ready_event.raw(), failed_event.raw()];
+                    let late = unsafe {
+                        WaitForMultipleObjects(2, handles.as_ptr(), 0, LATE_WATCH_TIMEOUT_MS)
+                    };
+                    if let Some(message) = late_outcome_message(late) {
+                        use tauri::Emitter;
+                        let _ = app.emit(crate::launch::EVENT_LAUNCH_LATE, message);
+                    }
+                });
+            return Err(LAUNCH_TIMEOUT_MESSAGE.to_string());
+        }
         wait_error(waited)
     }
 
@@ -272,6 +259,28 @@ mod win {
                 Err(LAUNCH_TIMEOUT_MESSAGE.to_string())
             );
         }
+
+        #[test]
+        fn maps_uac_cancel_and_other_launch_errors() {
+            assert_eq!(elevation_error(ERROR_CANCELLED), CANCELLED_MESSAGE);
+            assert_eq!(
+                elevation_error(5),
+                "Windows could not open the elevated window (error 5)."
+            );
+        }
+
+        #[test]
+        fn maps_late_launch_outcomes() {
+            assert_eq!(
+                late_outcome_message(WAIT_OBJECT_0),
+                Some(LATE_READY_MESSAGE)
+            );
+            assert_eq!(
+                late_outcome_message(WAIT_OBJECT_0 + 1),
+                Some(LATE_FAILED_MESSAGE)
+            );
+            assert_eq!(late_outcome_message(258), None);
+        }
     }
 }
 
@@ -279,7 +288,11 @@ mod win {
 ///
 /// Uses `runas.exe /trustlevel:0x20000` so Windows removes administrator rights
 /// from the child without a password prompt. The current process is never modified.
-pub fn deelevate_to_standard(shell_id: &str, wsl_distro: Option<&str>) -> Result<(), String> {
+pub fn deelevate_to_standard(
+    shell_id: &str,
+    wsl_distro: Option<&str>,
+    app: &tauri::AppHandle,
+) -> Result<(), String> {
     if !is_elevated() {
         return Err("This window already runs without administrator rights.".to_string());
     }
@@ -290,11 +303,11 @@ pub fn deelevate_to_standard(shell_id: &str, wsl_distro: Option<&str>) -> Result
         .map_err(|e| format!("Could not locate the rterminal executable: {e}"))?;
     #[cfg(windows)]
     {
-        win::runas_standard(&executable, &parameters)
+        win::runas_standard(&executable, &parameters, app)
     }
     #[cfg(not(windows))]
     {
-        let _ = (&executable, &parameters);
+        let _ = (&executable, &parameters, app);
         Err(
             "Opening a window without administrator rights is only available on Windows."
                 .to_string(),
@@ -322,14 +335,17 @@ pub fn elevate_to_admin(shell_id: &str, wsl_distro: Option<&str>) -> Result<(), 
     }
 }
 
-pub fn is_elevated() -> bool {
-    #[cfg(windows)]
-    {
-        win::is_elevated()
+/// Before the UI starts, lower a no-admin window to Medium integrity.
+/// A failed check or token change stops startup and tells the parent window.
+pub fn prepare_standard_process() {
+    let args: Vec<String> = std::env::args().collect();
+    if !launch::has_standard_flag(&args) {
+        return;
     }
-    #[cfg(not(windows))]
-    {
-        false
+    if let Err(error) = ensure_standard_integrity() {
+        eprintln!("{error}");
+        signal_launch_outcome(launch::LaunchOutcome::Failed);
+        std::process::exit(1);
     }
 }
 

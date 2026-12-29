@@ -1,30 +1,26 @@
+//! PTY session registry, shell spawning, and output/exit event threads.
+
+use crate::pty_batch::{take_batch, BATCH_DELAY, BATCH_MAX_BYTES};
+use crate::pty_session::{lock, PtySession};
 use crate::shells;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use portable_pty::{native_pty_system, Child, ChildKiller, CommandBuilder, MasterPty, PtySize};
+use portable_pty::{native_pty_system, Child, CommandBuilder, PtySize};
 use serde::Serialize;
 use std::collections::HashMap;
-use std::io::{ErrorKind, Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
+use std::io::{ErrorKind, Read};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 pub const EVENT_OUTPUT: &str = "pty://output";
 pub const EVENT_EXIT: &str = "pty://exit";
-
-/// Low latency flush window for small chunks; large bursts flush earlier at the byte cap.
-pub const BATCH_DELAY: Duration = Duration::from_millis(4);
-pub const BATCH_MAX_BYTES: usize = 48 * 1024;
 
 pub const MIN_COLS: u16 = 2;
 pub const MAX_COLS: u16 = 500;
 pub const MIN_ROWS: u16 = 1;
 pub const MAX_ROWS: u16 = 300;
 const READ_CHUNK_BYTES: usize = 16 * 1024;
-const MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
-const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Serialize)]
 struct OutputPayload {
@@ -36,12 +32,6 @@ struct OutputPayload {
 struct ExitPayload {
     id: String,
     code: Option<i32>,
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 pub fn is_valid_session_id(id: &str) -> bool {
@@ -61,236 +51,6 @@ pub fn normalize_size(cols: u16, rows: u16) -> Option<(u16, u16)> {
         cols.clamp(MIN_COLS, MAX_COLS),
         rows.clamp(MIN_ROWS, MAX_ROWS),
     ))
-}
-
-/// Collect a burst of output into batches capped at `max_bytes` with at most `delay` wait.
-///
-/// The first chunk is already available when this is called. More ready chunks are pulled
-/// until the byte cap is reached or the short deadline expires. Remaining bytes that do
-/// not fit are returned in later batches, in order.
-pub fn take_batch(
-    rx: &mpsc::Receiver<Vec<u8>>,
-    first: Vec<u8>,
-    delay: Duration,
-    max_bytes: usize,
-) -> Vec<Vec<u8>> {
-    let max_bytes = max_bytes.max(1);
-    let mut batches: Vec<Vec<u8>> = Vec::new();
-    let mut pending: Vec<u8> = first;
-    let deadline = Instant::now() + delay;
-
-    loop {
-        // Emit full batches immediately; an overflow chunk is split without waiting.
-        if pending.len() >= max_bytes {
-            batches.push(pending.drain(..max_bytes).collect());
-            continue;
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
-        match rx.recv_timeout(deadline - now) {
-            Ok(chunk) => {
-                pending.extend_from_slice(&chunk);
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => break,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                // Drain everything that is left in pending, then stop.
-                while pending.len() >= max_bytes {
-                    batches.push(pending.drain(..max_bytes).collect());
-                }
-                if !pending.is_empty() {
-                    batches.push(pending);
-                }
-                return batches;
-            }
-        }
-    }
-
-    if !pending.is_empty() {
-        batches.push(pending);
-    }
-    batches
-}
-
-#[cfg(windows)]
-mod win_job {
-    use std::ffi::c_void;
-    use std::mem::size_of;
-    use std::ptr;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    };
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
-    };
-
-    /// Owns a Job Object configured to kill all assigned processes when the handle closes.
-    pub struct JobHandle(HANDLE);
-
-    // The handle is only used with thread-safe kernel calls.
-    unsafe impl Send for JobHandle {}
-    unsafe impl Sync for JobHandle {}
-
-    impl Drop for JobHandle {
-        fn drop(&mut self) {
-            unsafe {
-                CloseHandle(self.0);
-            }
-        }
-    }
-
-    /// Put a freshly spawned shell into its own job so descendants die with the tab.
-    pub fn create_for_process(pid: u32) -> Option<JobHandle> {
-        unsafe {
-            let job = CreateJobObjectW(ptr::null(), ptr::null());
-            if job.is_null() {
-                return None;
-            }
-            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            let configured = SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast::<c_void>(),
-                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            );
-            if configured == 0 {
-                CloseHandle(job);
-                return None;
-            }
-            let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
-            if process.is_null() {
-                CloseHandle(job);
-                return None;
-            }
-            let assigned = AssignProcessToJobObject(job, process);
-            CloseHandle(process);
-            if assigned == 0 {
-                CloseHandle(job);
-                return None;
-            }
-            Some(JobHandle(job))
-        }
-    }
-
-    pub fn terminate(job: &JobHandle) {
-        unsafe {
-            let _ = TerminateJobObject(job.0, 1);
-        }
-    }
-}
-
-#[derive(Default)]
-struct ExitState {
-    done: bool,
-    code: Option<i32>,
-}
-
-pub struct PtySession {
-    id: String,
-    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
-    writer: Mutex<Option<Box<dyn Write + Send>>>,
-    killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
-    #[cfg(windows)]
-    job: Mutex<Option<win_job::JobHandle>>,
-    exited: AtomicBool,
-    exit_state: Mutex<ExitState>,
-    exit_cv: Condvar,
-}
-
-impl PtySession {
-    fn write_input(&self, data: &[u8]) -> Result<(), String> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        if data.len() > MAX_INPUT_BYTES {
-            return Err("The input is too large to send to the shell.".to_string());
-        }
-        if self.exited.load(Ordering::SeqCst) {
-            return Err("This session has ended.".to_string());
-        }
-        let mut guard = lock(&self.writer);
-        let writer = guard
-            .as_mut()
-            .ok_or_else(|| "This session has ended.".to_string())?;
-        writer
-            .write_all(data)
-            .map_err(|e| format!("Could not write to the shell: {e}"))
-    }
-
-    fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
-        if self.exited.load(Ordering::SeqCst) {
-            return Err("This session has ended.".to_string());
-        }
-        let guard = lock(&self.master);
-        let master = guard
-            .as_ref()
-            .ok_or_else(|| "This session has ended.".to_string())?;
-        master
-            .resize(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|e| format!("Could not resize the terminal: {e}"))
-    }
-
-    /// Mark the child as finished and wake the emitter so it can send the exit event.
-    fn finish(&self, code: Option<i32>) {
-        self.exited.store(true, Ordering::SeqCst);
-        let mut state = lock(&self.exit_state);
-        state.done = true;
-        state.code = code;
-        self.exit_cv.notify_all();
-    }
-
-    /// Wait (with a bound) until the child exit has been recorded.
-    fn wait_for_exit(&self) -> Option<i32> {
-        let deadline = Instant::now() + EXIT_FLUSH_TIMEOUT;
-        let mut state = lock(&self.exit_state);
-        loop {
-            if state.done {
-                return state.code;
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return None;
-            }
-            let (next, _) = self
-                .exit_cv
-                .wait_timeout(state, deadline - now)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state = next;
-        }
-    }
-
-    /// Kill the shell and its process tree, close PTY handles, and release resources.
-    pub fn close(&self) {
-        self.exited.store(true, Ordering::SeqCst);
-        #[cfg(windows)]
-        {
-            let mut guard = lock(&self.job);
-            if let Some(job) = guard.take() {
-                win_job::terminate(&job);
-                // Dropping the handle also terminates anything still assigned to the job.
-            }
-        }
-        {
-            let mut guard = lock(&self.killer);
-            if let Some(killer) = guard.as_mut() {
-                let _ = killer.kill();
-            }
-            guard.take();
-        }
-        // Dropping the writer and master closes ConPTY, which unblocks the reader thread.
-        lock(&self.writer).take();
-        lock(&self.master).take();
-    }
 }
 
 #[derive(Default)]
@@ -349,7 +109,7 @@ impl PtyManager {
 
         let pid = child.process_id();
         #[cfg(windows)]
-        let job = pid.and_then(win_job::create_for_process);
+        let job = pid.and_then(crate::pty_job::create_for_process);
         let mut killer = child.clone_killer();
 
         let reader = match pair.master.try_clone_reader() {
@@ -367,17 +127,14 @@ impl PtyManager {
             }
         };
 
-        let session = Arc::new(PtySession {
-            id: id.clone(),
-            master: Mutex::new(Some(pair.master)),
-            writer: Mutex::new(Some(writer)),
-            killer: Mutex::new(Some(killer)),
+        let session = Arc::new(PtySession::new(
+            id.clone(),
+            pair.master,
+            writer,
+            killer,
             #[cfg(windows)]
-            job: Mutex::new(job),
-            exited: AtomicBool::new(false),
-            exit_state: Mutex::new(ExitState::default()),
-            exit_cv: Condvar::new(),
-        });
+            job,
+        ));
 
         // Re-check under the lock so two concurrent creates cannot use the same id.
         {
@@ -534,7 +291,6 @@ fn start_threads(
         })
         .map_err(|e| format!("Could not start the shell wait task: {e}"))?;
 
-    let _ = &session;
     Ok(())
 }
 
@@ -573,50 +329,6 @@ mod tests {
         assert_eq!(
             normalize_size(u16::MAX, u16::MAX),
             Some((MAX_COLS, MAX_ROWS))
-        );
-    }
-
-    #[test]
-    fn batch_keeps_order_and_respects_byte_cap() {
-        let (tx, rx) = mpsc::channel();
-        for byte in 1u8..=10 {
-            tx.send(vec![byte; 4]).unwrap();
-        }
-        drop(tx);
-        let batches = take_batch(&rx, vec![0u8; 4], Duration::from_millis(50), 16);
-        let flat: Vec<u8> = batches.iter().flatten().copied().collect();
-        assert_eq!(flat.len(), 44);
-        assert!(batches.iter().all(|batch| batch.len() <= 16));
-        assert!(batches.len() >= 3);
-        let mut expected = vec![0u8; 4];
-        for byte in 1u8..=10 {
-            expected.extend(vec![byte; 4]);
-        }
-        assert_eq!(flat, expected);
-    }
-
-    #[test]
-    fn batch_returns_single_small_chunk_without_waiting_for_more() {
-        let (_tx, rx) = mpsc::channel();
-        let batches = take_batch(
-            &rx,
-            b"hello".to_vec(),
-            Duration::from_millis(2),
-            BATCH_MAX_BYTES,
-        );
-        assert_eq!(batches, vec![b"hello".to_vec()]);
-    }
-
-    #[test]
-    fn batch_splits_oversized_first_chunk() {
-        let (_tx, rx) = mpsc::channel();
-        let first = vec![7u8; 100];
-        let batches = take_batch(&rx, first.clone(), Duration::from_millis(2), 30);
-        let flat: Vec<u8> = batches.iter().flatten().copied().collect();
-        assert_eq!(flat, first);
-        assert_eq!(
-            batches.iter().map(|b| b.len()).collect::<Vec<_>>(),
-            vec![30, 30, 30, 10]
         );
     }
 }

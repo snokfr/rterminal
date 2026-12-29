@@ -1,5 +1,12 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { api, errorMessage, listenControlRequests, listenPtyExit, listenPtyOutput } from "./api";
+import {
+  api,
+  errorMessage,
+  listenControlRequests,
+  listenLaunchLate,
+  listenPtyExit,
+  listenPtyOutput,
+} from "./api";
 import type { ShellInfo } from "./api";
 import { renderAdminSlot } from "./admin-slot";
 import { ClipboardActions } from "./clipboard-actions";
@@ -48,6 +55,18 @@ export class App {
   private readonly unlistenFns: Array<() => void> = [];
   private readonly uiUnlistenFns: Array<() => void> = [];
 
+  // Shared actions passed to every controller that triggers them.
+  private readonly newTab = (): void => this.tabs.openDefaultTab();
+  private readonly closeTab = (id: string): void => {
+    void this.tabs.closeTab(id);
+  };
+  private readonly copySelection = (): void => {
+    void this.clipboard.copySelection();
+  };
+  private readonly pasteClipboard = (): void => {
+    void this.clipboard.pasteClipboard();
+  };
+
   constructor(root: HTMLElement) {
     this.root = root;
   }
@@ -84,6 +103,12 @@ export class App {
     const unlistenOutput = await listenPtyOutput((payload) => this.tabs.onOutput(payload));
     const unlistenExit = await listenPtyExit((payload) => this.tabs.onExit(payload));
     this.unlistenFns.push(unlistenOutput, unlistenExit);
+    try {
+      const unlistenLate = await listenLaunchLate((message) => this.toasts.show(message));
+      this.unlistenFns.push(unlistenLate);
+    } catch (error) {
+      console.warn("The slow-launch status listener was not available.", error);
+    }
 
     this.resizeObserver = new ResizeObserver(() => this.tabs.scheduleFit());
     this.resizeObserver.observe(this.el.terminals);
@@ -155,9 +180,7 @@ export class App {
 
     this.tabStrip = new TabStrip(this.el.tabs, {
       onActivateTab: (id) => this.tabs.activateTab(id, true),
-      onCloseTab: (id) => {
-        void this.tabs.closeTab(id);
-      },
+      onCloseTab: this.closeTab,
     });
 
     this.tabs = new TabManager(this.el.terminals, this.tabStrip, {
@@ -180,29 +203,19 @@ export class App {
     this.clipboard = new ClipboardActions(this.tabs, api, (message) => this.toasts.show(message));
     this.shortcuts = new GlobalShortcuts({
       activeTab: () => this.tabs.activeTab(),
-      openDefaultTab: () => this.tabs.openDefaultTab(),
-      closeTab: (id) => {
-        void this.tabs.closeTab(id);
-      },
+      openDefaultTab: this.newTab,
+      closeTab: this.closeTab,
       cycleTab: (direction) => this.tabs.cycleTab(direction),
       selectTabByIndex: (index) => this.tabs.selectTabByIndex(index),
       toggleSearch: () => this.search.toggle(),
-      copySelection: () => {
-        void this.clipboard.copySelection();
-      },
-      pasteClipboard: () => {
-        void this.clipboard.pasteClipboard();
-      },
+      copySelection: this.copySelection,
+      pasteClipboard: this.pasteClipboard,
     });
     this.contextMenu = new ContextMenuActions({
       getTab: (id) => this.tabs.getTab(id),
       activeTabId: () => this.tabs.activeTabId,
-      copySelection: () => {
-        void this.clipboard.copySelection();
-      },
-      pasteClipboard: () => {
-        void this.clipboard.pasteClipboard();
-      },
+      copySelection: this.copySelection,
+      pasteClipboard: this.pasteClipboard,
     });
 
     this.bridge = new ControlBridge(
@@ -223,7 +236,7 @@ export class App {
   }
 
   private bindUi(): void {
-    this.el.newTabBtn.addEventListener("click", () => this.tabs.openDefaultTab());
+    this.el.newTabBtn.addEventListener("click", this.newTab);
     this.el.menuBtn.addEventListener("click", () => this.menu.toggle());
     this.el.adminSlot.addEventListener("click", (event) => {
       const target = event.target as HTMLElement | null;

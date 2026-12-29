@@ -1,25 +1,15 @@
 import type { ISearchResultChangeEvent } from "@xterm/addon-search";
-import { api, decodeBase64, errorMessage } from "./api";
+import { errorMessage } from "./api";
 import type { ExitPayload, OutputPayload, ShellInfo, ShellLaunch } from "./api";
 import { defaultLaunch, findShell, launchForShell, titleForShell } from "./shell-meta";
-import { resizeSession, writeSessionInput } from "./session-io";
-import { PendingInputBuffer } from "./tab-input";
+import { TabSessionController, type SessionTab } from "./tab-session";
 import type { TabStrip, TabStripItem } from "./tab-strip";
-import { mountTabView } from "./tab-view";
-import type { TerminalView } from "./terminal";
-import { controlText } from "./ui";
+import { TerminalView } from "./terminal";
 
-const RESIZE_DEBOUNCE_MS = 24;
-
-export interface Tab extends TabStripItem {
+export interface Tab extends SessionTab, TabStripItem {
   shell: ShellInfo;
   launch: ShellLaunch;
   pane: HTMLDivElement;
-  view: TerminalView;
-  sentCols: number;
-  sentRows: number;
-  pendingInput: PendingInputBuffer;
-  resizeTimer: number;
 }
 
 export interface TabManagerHost {
@@ -41,21 +31,29 @@ export interface SendTextResult {
 }
 
 /**
- * Owns tab state, terminal views, PTY event routing, resizing, and tab lifecycle.
- * The tab strip is rendered through `TabStrip`; the app owns the title bar/admin slot.
+ * Owns the tab list, terminal pane views, active selection, and tab strip.
+ * PTY session work (startup, input, output/exit routing, resizing) lives in
+ * `TabSessionController`; the app owns the title bar and admin slot.
  */
 export class TabManager {
   private readonly tabs: Tab[] = [];
   private readonly tabById = new Map<string, Tab>();
   private activeId: string | null = null;
   private lastLaunch: ShellLaunch | null = null;
-  private fitFrame = 0;
+  private readonly sessions: TabSessionController<Tab>;
 
   constructor(
     private readonly terminals: HTMLElement,
     private readonly strip: TabStrip,
     private readonly host: TabManagerHost,
-  ) {}
+  ) {
+    this.sessions = new TabSessionController<Tab>({
+      isCurrent: (tabId) => this.tabById.has(tabId),
+      activeTab: () => this.activeTab(),
+      onChanged: () => this.renderStrip(),
+      showToast: (message) => this.host.showToast(message),
+    });
+  }
 
   init(initial: ShellLaunch | null): void {
     const launch = initial ?? defaultLaunch(this.host.shells());
@@ -113,7 +111,7 @@ export class TabManager {
   }
 
   /**
-   * Create a tab, open its terminal immediately, then ask Rust to start the PTY.
+   * Create a tab, mount its terminal immediately, then ask Rust to start the PTY.
    * Returns false if the terminal view or shell lookup failed before spawn.
    */
   openTab(launch: ShellLaunch, updateLastShell: boolean): boolean {
@@ -143,35 +141,23 @@ export class TabManager {
       view: null as unknown as TerminalView,
       sentCols: 0,
       sentRows: 0,
-      pendingInput: new PendingInputBuffer(),
-      resizeTimer: 0,
     };
-
-    try {
-      const mounted = mountTabView(this.terminals, id, {
-        onData: (data) => this.onTerminalData(tab, data),
-        onResize: (cols, rows) => this.onTerminalResize(tab, cols, rows),
-        onSearchResults: (event) => this.host.onSearchResults(tab.id, event),
-        onOpenLink: (uri) => this.host.onOpenLink(uri),
-      });
-      tab.pane = mounted.pane;
-      tab.view = mounted.view;
-    } catch (error) {
+    const mounted = this.mountView(tab);
+    if (!mounted) {
       const fallback = this.activeTab();
       if (fallback) {
         fallback.view.fit();
         fallback.view.focus();
       }
-      this.host.showToast(`Could not open the terminal: ${errorMessage(error)}`);
       return false;
     }
+    tab.pane = mounted.pane;
+    tab.view = mounted.view;
 
     this.tabs.push(tab);
     this.tabById.set(id, tab);
     this.activeId = id;
-    for (const candidate of this.tabs) {
-      candidate.pane.classList.toggle("is-active", candidate.id === id);
-    }
+    this.setActivePane(id);
 
     // The pane is already visible and active, so fit gives real initial dimensions.
     tab.view.fit();
@@ -182,58 +168,32 @@ export class TabManager {
 
     this.renderStrip();
     tab.view.focus();
-
-    const launchSpec = launchForShell(shell);
-    void this.startSession(tab, launchSpec, initialCols, initialRows);
+    this.sessions.start(tab, launchForShell(shell), initialCols, initialRows);
     return true;
   }
 
-  private async startSession(
+  private mountView(
     tab: Tab,
-    launch: ShellLaunch,
-    cols: number,
-    rows: number,
-  ): Promise<void> {
+  ): { pane: HTMLDivElement; view: TerminalView } | null {
+    const pane = document.createElement("div");
+    pane.className = "terminal-pane";
+    pane.dataset.tabId = tab.id;
+    const host = document.createElement("div");
+    host.className = "terminal-host";
+    pane.append(host);
+    this.terminals.append(pane);
     try {
-      await api.createSession(tab.id, launch.shellId, launch.wslDistro, cols, rows);
+      const view = new TerminalView(host, {
+        onData: (data) => this.sessions.handleInput(tab, data),
+        onResize: (cols, rows) => this.sessions.handleResize(tab, cols, rows),
+        onSearchResults: (event) => this.host.onSearchResults(tab.id, event),
+        onOpenLink: (uri) => this.host.onOpenLink(uri),
+      });
+      return { pane, view };
     } catch (error) {
-      if (this.tabById.get(tab.id) !== tab || tab.state !== "starting") {
-        return;
-      }
-      tab.state = "exited";
-      tab.exitCode = null;
-      tab.pendingInput.clear();
-      const detail = controlText(errorMessage(error));
-      tab.view.writeNotice(
-        `\r\n\x1b[1;31mCould not start ${tab.title}.\x1b[0m\r\n\x1b[2m${detail}\x1b[0m\r\n`,
-      );
-      this.renderStrip();
-      return;
-    }
-
-    if (this.tabById.get(tab.id) !== tab) {
-      // The tab closed while create_session was in flight. Kill the late session.
-      void api.closeSession(tab.id).catch(() => undefined);
-      return;
-    }
-
-    if (tab.state === "exited") {
-      // The process exited before create_session returned. Release backend state.
-      void api.closeSession(tab.id).catch(() => undefined);
-      return;
-    }
-
-    tab.state = "running";
-    if (tab.view.cols !== cols || tab.view.rows !== rows) {
-      this.pushResize(tab, tab.view.cols, tab.view.rows);
-    }
-    const buffered = tab.pendingInput.take();
-    if (buffered) {
-      this.writeToSession(tab, buffered);
-    }
-    this.renderStrip();
-    if (this.activeId === tab.id) {
-      tab.view.focus();
+      pane.remove();
+      this.host.showToast(`Could not open the terminal: ${errorMessage(error)}`);
+      return null;
     }
   }
 
@@ -245,17 +205,10 @@ export class TabManager {
     if (this.activeId !== id) {
       this.host.closeTransientUi();
       this.activeId = id;
-      for (const candidate of this.tabs) {
-        candidate.pane.classList.toggle("is-active", candidate.id === id);
-      }
+      this.setActivePane(id);
       this.renderStrip();
       tab.view.fit();
-      if (
-        tab.state === "running" &&
-        (tab.view.cols !== tab.sentCols || tab.view.rows !== tab.sentRows)
-      ) {
-        this.pushResize(tab, tab.view.cols, tab.view.rows);
-      }
+      this.sessions.syncSize(tab);
     }
     if (focus) {
       tab.view.focus();
@@ -288,19 +241,11 @@ export class TabManager {
     const wasActive = this.activeId === id;
 
     this.host.closeTransientUi();
-    if (tab.resizeTimer) {
-      window.clearTimeout(tab.resizeTimer);
-      tab.resizeTimer = 0;
-    }
-
     this.tabs.splice(index, 1);
     this.tabById.delete(id);
+    this.sessions.close(tab);
     tab.view.dispose();
     tab.pane.remove();
-
-    // Kill the shell immediately. If create_session is still in flight, startSession
-    // closes the session again when it resolves. close_session is idempotent.
-    void api.closeSession(id).catch(() => undefined);
 
     if (this.tabs.length === 0) {
       this.activeId = null;
@@ -321,46 +266,20 @@ export class TabManager {
 
   onOutput(payload: OutputPayload): void {
     const tab = this.tabById.get(payload.id);
-    if (!tab) {
-      return;
-    }
-    try {
-      tab.view.writeBytes(decodeBase64(payload.data));
-    } catch (error) {
-      console.error("Could not decode terminal output.", error);
+    if (tab) {
+      this.sessions.handleOutput(tab, payload);
     }
   }
 
   onExit(payload: ExitPayload): void {
     const tab = this.tabById.get(payload.id);
-    if (!tab || tab.state === "exited") {
-      return;
+    if (tab) {
+      this.sessions.handleExit(tab, payload);
     }
-    tab.state = "exited";
-    tab.exitCode = payload.code;
-    tab.pendingInput.clear();
-    if (tab.resizeTimer) {
-      window.clearTimeout(tab.resizeTimer);
-      tab.resizeTimer = 0;
-    }
-    const detail =
-      payload.code === null ? "Process ended" : `Process exited with code ${payload.code}`;
-    tab.view.writeNotice(`\r\n\x1b[2m[${detail}]\x1b[0m\r\n`);
-    this.renderStrip();
   }
 
-  /** Write user/API text to a tab, buffering while the session is still starting. */
-  async sendText(tab: Tab, text: string, appendNewline: boolean): Promise<SendTextResult> {
-    if (tab.state === "exited") {
-      throw new Error("The shell in this tab has exited.");
-    }
-    const payload = appendNewline ? `${text}\r` : text;
-    if (tab.state === "starting") {
-      this.onTerminalData(tab, payload);
-      return { buffered: true, chars: payload.length };
-    }
-    await api.writeSession(tab.id, payload);
-    return { buffered: false, chars: payload.length };
+  sendText(tab: Tab, text: string, appendNewline: boolean): Promise<SendTextResult> {
+    return this.sessions.sendText(tab, text, appendNewline);
   }
 
   activeSelection(): string {
@@ -368,25 +287,12 @@ export class TabManager {
   }
 
   scheduleFit(): void {
-    if (this.fitFrame) {
-      return;
-    }
-    this.fitFrame = requestAnimationFrame(() => {
-      this.fitFrame = 0;
-      this.activeTab()?.view.fit();
-    });
+    this.sessions.scheduleFit();
   }
 
   destroy(): void {
-    if (this.fitFrame) {
-      cancelAnimationFrame(this.fitFrame);
-      this.fitFrame = 0;
-    }
+    this.sessions.destroy();
     for (const tab of this.tabs) {
-      if (tab.resizeTimer) {
-        window.clearTimeout(tab.resizeTimer);
-        tab.resizeTimer = 0;
-      }
       tab.view.dispose();
     }
     this.tabs.length = 0;
@@ -395,57 +301,14 @@ export class TabManager {
     this.lastLaunch = null;
   }
 
+  private setActivePane(id: string): void {
+    for (const candidate of this.tabs) {
+      candidate.pane.classList.toggle("is-active", candidate.id === id);
+    }
+  }
+
   private renderStrip(): void {
     this.strip.render(this.tabs, this.activeId, this.host.isElevated());
     this.host.onTabsChanged();
-  }
-
-  private onTerminalData(tab: Tab, data: string): void {
-    if (this.tabById.get(tab.id) !== tab || tab.state === "exited") {
-      return;
-    }
-    if (tab.state === "starting") {
-      tab.pendingInput.append(data);
-      return;
-    }
-    this.writeToSession(tab, data);
-  }
-
-  private writeToSession(tab: Tab, data: string): void {
-    if (tab.state !== "running") {
-      return;
-    }
-    writeSessionInput(
-      tab.id,
-      data,
-      () => this.tabById.get(tab.id) === tab,
-      (message) => this.host.showToast(message),
-    );
-  }
-
-  private onTerminalResize(tab: Tab, cols: number, rows: number): void {
-    if (tab.state !== "running" || (cols === tab.sentCols && rows === tab.sentRows)) {
-      return;
-    }
-    if (tab.resizeTimer) {
-      window.clearTimeout(tab.resizeTimer);
-    }
-    tab.resizeTimer = window.setTimeout(() => {
-      tab.resizeTimer = 0;
-      if (this.tabById.get(tab.id) !== tab || tab.state !== "running") {
-        return;
-      }
-      const latestCols = tab.view.cols;
-      const latestRows = tab.view.rows;
-      if (latestCols !== tab.sentCols || latestRows !== tab.sentRows) {
-        this.pushResize(tab, latestCols, latestRows);
-      }
-    }, RESIZE_DEBOUNCE_MS);
-  }
-
-  private pushResize(tab: Tab, cols: number, rows: number): void {
-    tab.sentCols = cols;
-    tab.sentRows = rows;
-    resizeSession(tab.id, cols, rows);
   }
 }

@@ -10,24 +10,7 @@
     "frontendDist": "../dist"
   },
   "app": {
-    "windows": [
-      {
-        "label": "main",
-        "title": "rterminal",
-        "width": 1180,
-        "height": 760,
-        "minWidth": 720,
-        "minHeight": 440,
-        "center": true,
-        "resizable": true,
-        "decorations": false,
-        "transparent": false,
-        "shadow": true,
-        "visible": true,
-        "backgroundColor": "#0a0e14",
-        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling"
-      }
-    ],
+    "windows": [],
     "security": {
       "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost ws://127.0.0.1:1420 http://127.0.0.1:1420"
     }
@@ -35,6 +18,9 @@
   "bundle": {
     "active": true,
     "targets": ["nsis", "msi"],
+    "license": "MIT",
+    "licenseFile": "../LICENSE",
+    "copyright": "Copyright (c) 2026 rterminal contributors",
     "category": "DeveloperTool",
     "shortDescription": "A fast, modern Windows terminal",
     "longDescription": "rterminal is a fast, modern Windows terminal emulator built with Rust, Tauri, and xterm.js.",

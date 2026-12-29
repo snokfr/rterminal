@@ -27,10 +27,11 @@ vi.mock("./api", async (importOriginal) => {
     listenPtyOutput: vi.fn(),
     listenPtyExit: vi.fn(),
     listenControlRequests: vi.fn(),
+    listenLaunchLate: vi.fn(),
   };
 });
 
-import { api, listenPtyExit, listenPtyOutput } from "./api";
+import { api, listenLaunchLate, listenPtyExit, listenPtyOutput } from "./api";
 import { App } from "./app";
 import { mockTerminalState } from "./test-terminal";
 import { testShells } from "./test-fixtures";
@@ -39,6 +40,7 @@ const unlisteners = {
   output: vi.fn(),
   exit: vi.fn(),
   resize: vi.fn(),
+  late: vi.fn(),
 };
 
 async function flush(): Promise<void> {
@@ -75,8 +77,10 @@ beforeEach(() => {
   unlisteners.output.mockReset();
   unlisteners.exit.mockReset();
   unlisteners.resize.mockReset();
+  unlisteners.late.mockReset();
   vi.mocked(listenPtyOutput).mockReset().mockResolvedValue(unlisteners.output);
   vi.mocked(listenPtyExit).mockReset().mockResolvedValue(unlisteners.exit);
+  vi.mocked(listenLaunchLate).mockReset().mockResolvedValue(unlisteners.late);
   vi.stubGlobal(
     "ResizeObserver",
     class {
@@ -89,6 +93,7 @@ beforeEach(() => {
   vi.spyOn(api, "bootstrap").mockResolvedValue({
     version: "0.1.0",
     elevated: true,
+    integrity: "high",
     launchShell: { shellId: "cmd", wslDistro: null },
     shells: testShells,
     controlEnabled: false,
@@ -199,6 +204,20 @@ describe("App", () => {
     expect(unlisteners.output).toHaveBeenCalledTimes(1);
     expect(unlisteners.exit).toHaveBeenCalledTimes(1);
     expect(unlisteners.resize).toHaveBeenCalledTimes(1);
+    expect(unlisteners.late).toHaveBeenCalledTimes(1);
     expect(mockTerminalState.views[0].calls.dispose).toBe(1);
+  });
+
+  it("shows a toast when a slow launch reports its outcome later", async () => {
+    const root = setupRoot();
+    const app = new App(root);
+    await app.init();
+    await flush();
+
+    const onLate = vi.mocked(listenLaunchLate).mock.calls[0][0];
+    onLate("The new window finished starting after a delay.");
+    expect(root.querySelector(".toast-text")?.textContent).toBe(
+      "The new window finished starting after a delay.",
+    );
   });
 });

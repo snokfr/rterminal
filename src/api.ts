@@ -4,6 +4,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 export const PTY_OUTPUT_EVENT = "pty://output";
 export const PTY_EXIT_EVENT = "pty://exit";
 export const CONTROL_REQUEST_EVENT = "control://request";
+export const LAUNCH_LATE_EVENT = "launch://late";
 
 export interface ShellInfo {
   id: string;
@@ -21,6 +22,7 @@ export interface ShellLaunch {
 export interface BootstrapInfo {
   version: string;
   elevated: boolean;
+  integrity: string;
   launchShell: ShellLaunch | null;
   shells: ShellInfo[];
   controlEnabled: boolean;
@@ -100,6 +102,11 @@ export function listenPtyExit(handler: (payload: ExitPayload) => void): Promise<
 
 export function listenControlRequests(handler: (payload: ControlRequestPayload) => void): Promise<UnlistenFn> {
   return listen<ControlRequestPayload>(CONTROL_REQUEST_EVENT, (event) => handler(event.payload));
+}
+
+/** Listen for a slow no-admin launch that reports ready or failed after the wait timeout. */
+export function listenLaunchLate(handler: (message: string) => void): Promise<UnlistenFn> {
+  return listen<string>(LAUNCH_LATE_EVENT, (event) => handler(event.payload));
 }
 
 /** Decode a base64 payload from the Rust batcher into raw bytes for xterm.js. */

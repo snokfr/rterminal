@@ -43,16 +43,25 @@ fn quote_join(args: &[String]) -> String {
         .join(" ")
 }
 
-/// Arguments passed to a non-admin rterminal.exe instance.
-pub fn build_standard_args(
-    shell_id: &str,
-    wsl_distro: Option<&str>,
-) -> Result<Vec<String>, String> {
+fn build_shell_args(shell_id: &str, wsl_distro: Option<&str>) -> Result<Vec<String>, String> {
     let spec = parse_shell_spec(shell_id, wsl_distro)?;
     let mut args = vec![format!("--shell={}", spec.kind.id())];
     if let Some(distro) = spec.wsl_distro {
         args.push(format!("--wsl-distro={distro}"));
     }
+    Ok(args)
+}
+
+/// Arguments passed to a non-admin rterminal.exe instance.
+///
+/// `--standard` tells the child to verify it has no administrator rights and
+/// lower its token integrity to Medium.
+pub fn build_standard_args(
+    shell_id: &str,
+    wsl_distro: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let mut args = build_shell_args(shell_id, wsl_distro)?;
+    args.push("--standard".to_string());
     Ok(args)
 }
 
@@ -62,8 +71,13 @@ pub fn build_elevation_args(
     wsl_distro: Option<&str>,
 ) -> Result<Vec<String>, String> {
     let mut args = vec!["--elevated".to_string()];
-    args.extend(build_standard_args(shell_id, wsl_distro)?);
+    args.extend(build_shell_args(shell_id, wsl_distro)?);
     Ok(args)
+}
+
+/// True when a window was started by the no-admin launch flow.
+pub fn has_standard_flag(args: &[String]) -> bool {
+    args.iter().skip(1).any(|arg| arg == "--standard")
 }
 
 /// A single `lpParameters` string for ShellExecuteExW.
@@ -96,6 +110,9 @@ pub fn parse_launch_event(args: &[String]) -> Option<String> {
         })
     })
 }
+
+/// Frontend event sent when a slow launch reports ready or failed after the wait timeout.
+pub const EVENT_LAUNCH_LATE: &str = "launch://late";
 
 /// Outcome events shared by a parent window and the new window it launched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,20 +185,25 @@ mod tests {
     }
 
     #[test]
-    fn standard_args_omit_elevated_flag_and_quote_distros() {
+    fn standard_args_mark_standard_mode_and_quote_distros() {
         assert_eq!(
             build_standard_args("cmd", None).unwrap(),
-            vec!["--shell=cmd".to_string()]
+            vec!["--shell=cmd".to_string(), "--standard".to_string()]
         );
         assert_eq!(
             build_standard_param_string("wsl", Some("My Distro")).unwrap(),
-            "--shell=wsl \"--wsl-distro=My Distro\""
+            "--shell=wsl \"--wsl-distro=My Distro\" --standard"
         );
         assert_eq!(
             build_standard_param_string("wsl:Ubuntu 24.04", None).unwrap(),
-            "--shell=wsl \"--wsl-distro=Ubuntu 24.04\""
+            "--shell=wsl \"--wsl-distro=Ubuntu 24.04\" --standard"
         );
         assert!(build_standard_args("nope", None).is_err());
+        assert!(has_standard_flag(&[
+            "rterminal.exe".to_string(),
+            "--standard".to_string()
+        ]));
+        assert!(!has_standard_flag(&["rterminal.exe".to_string()]));
     }
 
     #[test]

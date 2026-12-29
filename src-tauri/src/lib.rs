@@ -5,7 +5,15 @@ mod http;
 mod launch;
 mod links;
 mod pty;
+mod pty_batch;
+#[cfg(windows)]
+mod pty_job;
+mod pty_session;
+mod shell_paths;
 mod shells;
+mod token;
+mod window;
+mod wsl;
 
 use pty::PtyManager;
 use serde::Serialize;
@@ -24,6 +32,7 @@ struct ShellLaunch {
 struct BootstrapInfo {
     version: String,
     elevated: bool,
+    integrity: String,
     launch_shell: Option<ShellLaunch>,
     shells: Vec<shells::ShellInfo>,
     control_enabled: bool,
@@ -31,7 +40,8 @@ struct BootstrapInfo {
 
 /// Parse launch arguments for the initial shell. `--elevated` is only honored when
 /// Windows reports that this process token is actually elevated. A non-admin
-/// relaunch (`runas /trustlevel:0x20000`) passes `--shell=` without `--elevated`.
+/// relaunch (`runas /trustlevel:0x20000`) passes `--shell=` and `--standard`
+/// without `--elevated`.
 fn parse_launch_request(args: &[String], actually_elevated: bool) -> Option<ShellLaunch> {
     let mut elevated_flag = false;
     let mut shell_id: Option<String> = None;
@@ -79,6 +89,7 @@ async fn bootstrap(
     Ok(BootstrapInfo {
         version: env!("CARGO_PKG_VERSION").to_string(),
         elevated,
+        integrity: elevation::integrity_label().to_string(),
         launch_shell,
         shells: catalog,
         control_enabled: state.enabled(),
@@ -169,9 +180,13 @@ async fn elevate_shell(shell_id: String, wsl_distro: Option<String>) -> Result<(
 }
 
 #[tauri::command]
-async fn deelevate_shell(shell_id: String, wsl_distro: Option<String>) -> Result<(), String> {
+async fn deelevate_shell(
+    app: tauri::AppHandle,
+    shell_id: String,
+    wsl_distro: Option<String>,
+) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        elevation::deelevate_to_standard(&shell_id, wsl_distro.as_deref())
+        elevation::deelevate_to_standard(&shell_id, wsl_distro.as_deref(), &app)
     })
     .await
     .map_err(|e| format!("Could not start the window without administrator rights: {e}"))?
@@ -213,6 +228,7 @@ async fn clipboard_write_text(text: String) -> Result<(), String> {
 }
 
 pub fn run() {
+    elevation::prepare_standard_process();
     let manager = Arc::new(PtyManager::default());
     let control_state = control::create_state(elevation::is_elevated(), env!("CARGO_PKG_VERSION"));
     #[cfg(windows)]
@@ -221,15 +237,27 @@ pub fn run() {
     tauri::Builder::default()
         .manage(manager)
         .manage(control_state)
-        .setup(move |_app| {
+        .setup(move |app| {
+            let base_dir = app.path().app_local_data_dir()?;
+            let data_directory =
+                if matches!(elevation::integrity_label(), "medium" | "low" | "untrusted") {
+                    base_dir.join("webview2-medium")
+                } else {
+                    base_dir
+                };
+            let window = match window::create_main_window(app, data_directory) {
+                Ok(window) => window,
+                Err(error) => {
+                    elevation::signal_launch_failed();
+                    return Err(error.into());
+                }
+            };
             #[cfg(windows)]
             {
                 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-                if let Some(window) = _app.get_webview_window("main") {
-                    if let Ok(handle) = HasWindowHandle::window_handle(&window) {
-                        if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-                            control_for_setup.set_hwnd(Some(win32.hwnd.get()));
-                        }
+                if let Ok(handle) = HasWindowHandle::window_handle(&window) {
+                    if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                        control_for_setup.set_hwnd(Some(win32.hwnd.get()));
                     }
                 }
             }
@@ -299,6 +327,8 @@ mod tests {
         );
         let input = args(&["rterminal.exe"]);
         assert_eq!(parse_launch_request(&input, false), None);
+        let input = args(&["rterminal.exe", "--shell=cmd", "--standard"]);
+        assert_eq!(parse_launch_request(&input, false).unwrap().shell_id, "cmd");
     }
 
     #[test]

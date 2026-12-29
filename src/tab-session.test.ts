@@ -1,7 +1,11 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "./api";
-import { isBenignSessionError, resizeSession as sendResize, writeSessionInput } from "./session-io";
+import {
+  isBenignSessionError,
+  resizeSession as sendResize,
+  writeSessionInput,
+} from "./tab-session";
 
 async function flush(): Promise<void> {
   await Promise.resolve();
@@ -17,7 +21,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("session-io", () => {
+describe("tab-session I/O helpers", () => {
   it("recognizes closed-session errors without hiding other failures", () => {
     expect(isBenignSessionError("The session has ended.")).toBe(true);
     expect(isBenignSessionError("SESSION NOT FOUND")).toBe(true);

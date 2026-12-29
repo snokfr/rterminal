@@ -1,68 +1,15 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from "vitest";
-import type { ControlMenuTarget, ControlSearchTarget, ControlTabInfo } from "./control-bridge";
-import { createControlHost, type ControlHostSources, type ControlTabSource } from "./control-host";
+import type { ControlMenuTarget, ControlSearchTarget } from "./control-bridge";
+import { createControlHost } from "./control-host";
 import type { ShellLaunch } from "./api";
-import type { Tab } from "./tabs";
-import { cmdShell, testShells } from "./test-fixtures";
+import type { TabManager } from "./tabs";
+import { controlTabInfo, fakeTab, testShells } from "./test-fixtures";
 
-const tabInfo: ControlTabInfo = {
-  id: "t1",
-  title: "Command Prompt",
-  shellId: "cmd",
-  shellKind: "cmd",
-  shellLabel: "Command Prompt",
-  shellDetail: "cmd.exe",
-  wslDistro: null,
-  state: "running",
-  exitCode: null,
-  active: true,
-  cols: 80,
-  rows: 24,
-  sentCols: 80,
-  sentRows: 24,
-  hasSelection: false,
-};
-
-function makeTab(): Tab {
-  return {
-    id: "t1",
-    title: "Command Prompt",
-    state: "running",
-    exitCode: null,
-    shellKind: "cmd",
-    shellDetail: "cmd.exe",
-    wslDistro: null,
-    shell: cmdShell,
-    launch: { shellId: "cmd", wslDistro: null },
-    pane: null,
-    view: {
-      cols: 80,
-      rows: 24,
-      term: {
-        buffer: {
-          active: {
-            length: 1,
-            cursorX: 0,
-            cursorY: 0,
-            viewportY: 0,
-            baseY: 0,
-            getLine: () => ({ translateToString: () => "hello" }),
-          },
-        },
-      },
-      hasSelection: () => false,
-      getSelection: () => "",
-    },
-    sentCols: 80,
-    sentRows: 24,
-    pendingInput: null,
-    resizeTimer: 0,
-  } as unknown as Tab;
-}
+const tabInfo = controlTabInfo({ title: "Command Prompt", shellId: "cmd", shellKind: "cmd", shellLabel: "Command Prompt", shellDetail: "cmd.exe", active: true });
 
 function setup() {
-  const tab = makeTab();
+  const tab = fakeTab({ lines: ["hello"], sentCols: 80, sentRows: 24 });
   const tabs = {
     activeTabId: "t1",
     lastShell: { shellId: "cmd", wslDistro: null } as ShellLaunch | null,
@@ -77,11 +24,11 @@ function setup() {
   };
   const search = {} as ControlSearchTarget;
   const menu = {} as ControlMenuTarget;
-  const sources: ControlHostSources = {
+  const sources = {
     version: () => "0.1.0",
     elevated: () => true,
     shells: () => testShells,
-    tabs: tabs as unknown as ControlTabSource,
+    tabs: tabs as unknown as TabManager,
     toasts: () => ["saved"],
     search,
     menu,

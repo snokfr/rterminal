@@ -1,64 +1,11 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
-import { PendingInputBuffer } from "./tab-input";
 import { controlTabSnapshots, terminalTextSnapshot } from "./tab-snapshots";
-import type { Tab } from "./tabs";
-import { cmdShell, powershellShell } from "./test-fixtures";
-
-function makeTab(
-  options: {
-    id?: string;
-    title?: string;
-    state?: string;
-    lines?: string[];
-    selection?: string;
-    shell?: typeof cmdShell;
-  } = {},
-): Tab {
-  const lines = options.lines ?? ["one", "two", "three", ""];
-  const selection = options.selection ?? "";
-  return {
-    id: options.id ?? "t1",
-    title: options.title ?? "Command Prompt",
-    state: options.state ?? "running",
-    exitCode: null,
-    shellKind: options.shell?.kind ?? "cmd",
-    shellDetail: options.shell?.detail ?? "cmd.exe",
-    wslDistro: options.shell?.wslDistro ?? null,
-    shell: options.shell ?? cmdShell,
-    launch: { shellId: "cmd", wslDistro: null },
-    pane: null,
-    view: {
-      cols: 80,
-      rows: 24,
-      term: {
-        buffer: {
-          active: {
-            length: lines.length,
-            cursorX: 4,
-            cursorY: 2,
-            viewportY: 1,
-            baseY: 0,
-            getLine: (index: number) =>
-              index < lines.length
-                ? { translateToString: () => lines[index] }
-                : undefined,
-          },
-        },
-      },
-      hasSelection: () => selection.length > 0,
-      getSelection: () => selection,
-    },
-    sentCols: 70,
-    sentRows: 20,
-    pendingInput: new PendingInputBuffer(),
-    resizeTimer: 0,
-  } as unknown as Tab;
-}
+import { fakeTab, powershellShell } from "./test-fixtures";
 
 describe("terminalTextSnapshot", () => {
   it("returns the last lines with cursor metadata and trims trailing blanks", () => {
-    const tab = makeTab({ lines: ["one", "two", "three", ""], selection: "two" });
+    const tab = fakeTab({ lines: ["one", "two", "three", ""], selection: "two" });
 
     expect(terminalTextSnapshot(tab, 2)).toMatchObject({
       tabId: "t1",
@@ -87,8 +34,8 @@ describe("terminalTextSnapshot", () => {
 
 describe("controlTabSnapshots", () => {
   it("maps tab state, shell metadata, sizes, and active/selection flags", () => {
-    const first = makeTab({ id: "t1", selection: "pick" });
-    const second = makeTab({
+    const first = fakeTab({ id: "t1", selection: "pick" });
+    const second = fakeTab({
       id: "t2",
       title: "PowerShell",
       shell: powershellShell,

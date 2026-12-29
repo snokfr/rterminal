@@ -1,20 +1,11 @@
+//! Shell catalog, shell id parsing, and launch command resolution.
+
+use crate::shell_paths::{
+    find_wsl_with, home_dir, local_exe, path_dirs, resolve_powershell_with, system_root_dir,
+};
+use crate::wsl::{list_wsl_distros, parse_wsl_distros};
 use serde::{Deserialize, Serialize};
-use std::env;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::thread;
-use std::time::Duration;
-
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
-/// CREATE_NO_WINDOW keeps helper processes (WSL discovery) from flashing a console.
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-/// Do not let a stuck WSL service delay app startup forever.
-const WSL_LIST_TIMEOUT: Duration = Duration::from_millis(1500);
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -130,180 +121,10 @@ pub fn parse_shell_spec(shell_id: &str, wsl_distro: Option<&str>) -> Result<Shel
     }
 }
 
-pub fn find_on_path(executable: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
-    let mut names = vec![executable.to_string()];
-    if !executable.to_ascii_lowercase().ends_with(".exe") {
-        names.push(format!("{executable}.exe"));
-    }
-    for dir in dirs {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        for name in &names {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
-fn local_exe(
-    file: &str,
-    system_subdirs: &[&str],
-    system_root: Option<&Path>,
-    search_dirs: &[PathBuf],
-) -> Option<PathBuf> {
-    if let Some(root) = system_root {
-        let mut candidate = root.to_path_buf();
-        for part in system_subdirs {
-            candidate.push(part);
-        }
-        candidate.push(file);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    find_on_path(file, search_dirs)
-}
-
-/// Resolve PowerShell. `pwsh.exe` wins over Windows PowerShell.
-pub fn resolve_powershell_with(
-    pwsh_dirs: &[PathBuf],
-    system_root: Option<&Path>,
-    fallback_dirs: &[PathBuf],
-) -> Option<(PathBuf, &'static str)> {
-    if let Some(pwsh) = find_on_path("pwsh.exe", pwsh_dirs) {
-        return Some((pwsh, "pwsh.exe"));
-    }
-    if let Some(root) = system_root {
-        let windows_powershell = root
-            .join("System32")
-            .join("WindowsPowerShell")
-            .join("v1.0")
-            .join("powershell.exe");
-        if windows_powershell.is_file() {
-            return Some((windows_powershell, "Windows PowerShell"));
-        }
-    }
-    if let Some(powershell) = find_on_path("powershell.exe", fallback_dirs) {
-        return Some((powershell, "Windows PowerShell"));
-    }
-    None
-}
-
-pub fn find_wsl_with(system_root: Option<&Path>, search_dirs: &[PathBuf]) -> Option<PathBuf> {
-    local_exe("wsl.exe", &["System32"], system_root, search_dirs)
-}
-
-fn path_dirs() -> Vec<PathBuf> {
-    env::var_os("PATH")
-        .map(|value| {
-            env::split_paths(&value)
-                .filter(|p| !p.as_os_str().is_empty())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn system_root_dir() -> Option<PathBuf> {
-    env::var_os("SystemRoot")
-        .or_else(|| env::var_os("WINDIR"))
-        .map(PathBuf::from)
-}
-
-fn home_dir() -> Option<PathBuf> {
-    if let Some(profile) = env::var_os("USERPROFILE") {
-        if !profile.is_empty() {
-            return Some(PathBuf::from(profile));
-        }
-    }
-    match (env::var_os("HOMEDRIVE"), env::var_os("HOMEPATH")) {
-        (Some(drive), Some(path)) => {
-            let mut home = PathBuf::from(drive);
-            home.push(path);
-            Some(home)
-        }
-        _ => None,
-    }
-}
-
-/// Decode `wsl.exe -l -q` output. WSL normally writes UTF-16LE with NUL bytes.
-pub fn decode_wsl_bytes(bytes: &[u8]) -> String {
-    let text = if bytes.contains(&0) {
-        let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .collect();
-        String::from_utf16_lossy(&units)
-    } else {
-        String::from_utf8_lossy(bytes).into_owned()
-    };
-    text.trim_start_matches('\u{feff}').replace('\0', "")
-}
-
-pub fn parse_wsl_distros(text: &str) -> Vec<String> {
-    let mut distros: Vec<String> = Vec::new();
-    for raw_line in text.lines() {
-        let name = raw_line
-            .trim()
-            .trim_start_matches('\u{feff}')
-            .trim_start_matches('*')
-            .trim();
-        if name.is_empty() || name.len() > 128 {
-            continue;
-        }
-        if name.chars().any(|c| c.is_control()) {
-            continue;
-        }
-        if name.contains("Windows Subsystem for Linux") {
-            continue;
-        }
-        if distros
-            .iter()
-            .any(|existing| existing.to_lowercase() == name.to_lowercase())
-        {
-            continue;
-        }
-        distros.push(name.to_string());
-    }
-    distros
-}
-
-/// Ask `wsl.exe -l -q` for distributions. Returns empty on any failure or timeout.
-pub fn list_wsl_distros(program: &Path) -> Vec<String> {
-    let program = program.to_path_buf();
-    let (tx, rx) = mpsc::channel();
-    let spawned = thread::Builder::new()
-        .name("rt-wsl-list".to_string())
-        .spawn(move || {
-            let mut command = Command::new(&program);
-            command
-                .args(["-l", "-q"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            #[cfg(windows)]
-            command.creation_flags(CREATE_NO_WINDOW);
-            let distros = match command.output() {
-                Ok(output) if output.status.success() => {
-                    parse_wsl_distros(&decode_wsl_bytes(&output.stdout))
-                }
-                _ => Vec::new(),
-            };
-            let _ = tx.send(distros);
-        });
-    if spawned.is_err() {
-        return Vec::new();
-    }
-    rx.recv_timeout(WSL_LIST_TIMEOUT).unwrap_or_default()
-}
-
 /// Build the shell catalog from explicit search locations. Kept pure for tests.
 pub fn build_catalog(
     path_dirs: &[PathBuf],
-    system_root: Option<&Path>,
+    system_root: Option<&std::path::Path>,
     wsl_distros: &[String],
 ) -> Vec<ShellInfo> {
     let mut shells = Vec::new();
@@ -407,7 +228,10 @@ pub fn resolve_launch(shell_id: &str, wsl_distro: Option<&str>) -> Result<Launch
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shell_paths::resolve_powershell_with;
+    use std::env;
     use std::fs;
+    use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
@@ -518,35 +342,7 @@ mod tests {
 
     #[test]
     fn returns_none_when_no_powershell_exists() {
-        let temp = TempDir::new("nops");
         assert!(resolve_powershell_with(&[], None, &[]).is_none());
-        let _ = temp;
-    }
-
-    #[test]
-    fn decodes_utf16le_wsl_output() {
-        let mut bytes = Vec::new();
-        for unit in "Ubuntu-24.04\r\nDebian\r\n".encode_utf16() {
-            bytes.extend_from_slice(&unit.to_le_bytes());
-        }
-        let decoded = decode_wsl_bytes(&bytes);
-        assert_eq!(
-            parse_wsl_distros(&decoded),
-            vec!["Ubuntu-24.04".to_string(), "Debian".to_string()]
-        );
-    }
-
-    #[test]
-    fn parses_plain_and_deduplicates_distros() {
-        let text = "\u{feff}Ubuntu\r\n* docker-desktop \r\nubuntu\r\n\r\nDebian\r\n";
-        assert_eq!(
-            parse_wsl_distros(text),
-            vec![
-                "Ubuntu".to_string(),
-                "docker-desktop".to_string(),
-                "Debian".to_string()
-            ]
-        );
     }
 
     #[test]
