@@ -20,7 +20,7 @@ describe("WindowLauncher", () => {
     expect(h.notify).toHaveBeenCalledWith("Opened a new administrator window.", "success");
   });
 
-  it("requests a standard window with the selected WSL distro", async () => {
+  it("requests a no-admin window with the selected WSL distro", async () => {
     const h = setup();
     await expect(
       h.launcher.deelevate({ shellId: "wsl", wslDistro: "Ubuntu 24.04" }),

@@ -10,7 +10,7 @@ export interface LaunchApi {
 export type LaunchNotify = (message: string, kind?: ToastKind) => void;
 
 /**
- * Starts a new elevated or standard window for a shell. Only one launch request
+ * Starts a new elevated or no-admin window for a shell. Only one launch request
  * can be in flight at a time so a double click cannot open two windows.
  */
 export class WindowLauncher {

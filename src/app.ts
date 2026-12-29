@@ -3,23 +3,24 @@ import { api, errorMessage, listenControlRequests, listenPtyExit, listenPtyOutpu
 import type { ShellInfo } from "./api";
 import { renderAdminSlot } from "./admin-slot";
 import { ClipboardActions } from "./clipboard-actions";
+import { ContextMenuActions } from "./context-menu";
 import { ControlBridge } from "./control-bridge";
 import { createControlHost } from "./control-host";
-import { icons } from "./icons";
+import { GlobalShortcuts } from "./global-shortcuts";
 import { ShellMenu } from "./menu";
 import { SearchController } from "./search";
 import { launchForShell } from "./shell-meta";
 import { mountAppShell, type AppElements } from "./shell-view";
-import { resolveShortcut } from "./shortcuts";
 import { TabStrip } from "./tab-strip";
 import { TabManager } from "./tabs";
 import { ToastStack } from "./toasts";
-import { iconHtml } from "./ui";
+import { WindowChrome } from "./window-chrome";
 import { WindowLauncher } from "./window-launch";
 
 /**
- * App shell: window chrome, elevation, links, and wiring between the tab/session
- * manager, find bar, shell menu, clipboard actions, toasts, and optional control bridge.
+ * App shell: bootstrap wiring between the DOM view and the independent controllers
+ * for tabs, menu, search, clipboard, shortcuts, context menu, window chrome, and
+ * the optional control bridge.
  */
 export class App {
   private readonly root: HTMLElement;
@@ -32,8 +33,11 @@ export class App {
 
   private el!: AppElements;
   private toasts!: ToastStack;
+  private chrome!: WindowChrome;
   private launcher!: WindowLauncher;
   private clipboard!: ClipboardActions;
+  private shortcuts!: GlobalShortcuts;
+  private contextMenu!: ContextMenuActions;
   private resizeObserver: ResizeObserver | null = null;
   private tabStrip!: TabStrip;
   private tabs!: TabManager;
@@ -57,8 +61,18 @@ export class App {
 
     this.el = mountAppShell(this.root);
     this.toasts = new ToastStack(this.el.toastStack);
+    this.chrome = new WindowChrome(
+      {
+        shell: this.el.shell,
+        minBtn: this.el.minBtn,
+        maxBtn: this.el.maxBtn,
+        closeBtn: this.el.closeBtn,
+      },
+      this.win,
+      (message) => this.toasts.show(message),
+    );
     this.createControllers();
-    this.applyElevatedState();
+    this.chrome.init(this.elevated);
     this.bindUi();
 
     // Diagnostics only exist for API-driven runs. Normal sessions keep clean consoles.
@@ -77,13 +91,12 @@ export class App {
     try {
       const unlistenResized = await this.win.onResized(() => {
         this.tabs.scheduleFit();
-        void this.refreshMaximizedState();
+        this.chrome.handleResized();
       });
       this.uiUnlistenFns.push(unlistenResized);
     } catch (error) {
       console.warn("Window resize listener was not available.", error);
     }
-    void this.refreshMaximizedState();
 
     this.tabs.init(info.launchShell);
 
@@ -160,11 +173,37 @@ export class App {
         void this.openExternalLink(uri);
       },
       onSearchResults: (tabId, event) => this.search.onResults(tabId, event),
-      closeWindow: () => this.closeWindow(),
+      closeWindow: () => this.chrome.closeWindow(),
     });
 
     this.launcher = new WindowLauncher((message, kind) => this.toasts.show(message, kind));
     this.clipboard = new ClipboardActions(this.tabs, api, (message) => this.toasts.show(message));
+    this.shortcuts = new GlobalShortcuts({
+      activeTab: () => this.tabs.activeTab(),
+      openDefaultTab: () => this.tabs.openDefaultTab(),
+      closeTab: (id) => {
+        void this.tabs.closeTab(id);
+      },
+      cycleTab: (direction) => this.tabs.cycleTab(direction),
+      selectTabByIndex: (index) => this.tabs.selectTabByIndex(index),
+      toggleSearch: () => this.search.toggle(),
+      copySelection: () => {
+        void this.clipboard.copySelection();
+      },
+      pasteClipboard: () => {
+        void this.clipboard.pasteClipboard();
+      },
+    });
+    this.contextMenu = new ContextMenuActions({
+      getTab: (id) => this.tabs.getTab(id),
+      activeTabId: () => this.tabs.activeTabId,
+      copySelection: () => {
+        void this.clipboard.copySelection();
+      },
+      pasteClipboard: () => {
+        void this.clipboard.pasteClipboard();
+      },
+    });
 
     this.bridge = new ControlBridge(
       createControlHost({
@@ -184,7 +223,6 @@ export class App {
   }
 
   private bindUi(): void {
-    // New tab and shell menu.
     this.el.newTabBtn.addEventListener("click", () => this.tabs.openDefaultTab());
     this.el.menuBtn.addEventListener("click", () => this.menu.toggle());
     this.el.adminSlot.addEventListener("click", (event) => {
@@ -200,130 +238,15 @@ export class App {
       }
     });
 
-    // Window controls.
-    this.el.minBtn.addEventListener("click", () => this.runWindowAction(this.win.minimize()));
-    this.el.maxBtn.addEventListener("click", () => {
-      this.runWindowAction(
-        this.win.toggleMaximize().then(() => {
-          void this.refreshMaximizedState();
-        }),
-      );
-    });
-    this.el.closeBtn.addEventListener("click", () => {
-      void this.closeWindow();
-    });
-
-    // Global handlers. Menu, search, and tab-strip listeners live in their controllers.
-    window.addEventListener("keydown", this.onGlobalKeyDown, true);
-    document.addEventListener("contextmenu", this.onDocumentContextMenu);
+    this.shortcuts.bind();
+    this.contextMenu.bind();
     window.addEventListener("beforeunload", this.onBeforeUnload);
-  }
-
-  private applyElevatedState(): void {
-    this.el.shell.classList.toggle("is-elevated", this.elevated);
-    const title = this.elevated ? "rterminal - Administrator" : "rterminal";
-    document.documentElement.dataset.elevated = String(this.elevated);
-    try {
-      Object.defineProperty(document, "title", { value: title, configurable: true });
-    } catch {
-      // The OS title is a secondary indicator; the admin badge in the UI is primary.
-    }
-    void this.win.setTitle(title).catch(() => {
-      // Missing window title permission does not affect the in-app admin badge.
-    });
   }
 
   private updateAdminSlot(): void {
     const launch = this.tabs.activeTab()?.launch ?? this.tabs.lastShell;
     renderAdminSlot(this.el.adminSlot, this.elevated, this.shells, launch);
   }
-
-  // ---------------------------------------------------------------------------
-  // Global shortcuts, context menu, links
-  // ---------------------------------------------------------------------------
-
-  private readonly onGlobalKeyDown = (event: KeyboardEvent): void => {
-    if (event.defaultPrevented || event.isComposing) {
-      return;
-    }
-    const active = this.tabs.activeTab();
-    const match = resolveShortcut({
-      key: event.key,
-      ctrlKey: event.ctrlKey,
-      shiftKey: event.shiftKey,
-      altKey: event.altKey,
-      metaKey: event.metaKey,
-      editable: this.isEditableTarget(event.target),
-      hasSelection: active?.view.hasSelection() ?? false,
-    });
-    if (!match) {
-      return;
-    }
-    this.consumeShortcut(event);
-    switch (match.action) {
-      case "new-tab":
-        this.tabs.openDefaultTab();
-        break;
-      case "close-tab":
-        if (active) {
-          void this.tabs.closeTab(active.id);
-        }
-        break;
-      case "next-tab":
-        this.tabs.cycleTab(1);
-        break;
-      case "previous-tab":
-        this.tabs.cycleTab(-1);
-        break;
-      case "select-tab":
-        if (match.tabIndex !== undefined) {
-          this.tabs.selectTabByIndex(match.tabIndex);
-        }
-        break;
-      case "toggle-search":
-        this.search.toggle();
-        break;
-      case "copy":
-        void this.clipboard.copySelection();
-        break;
-      case "paste":
-        void this.clipboard.pasteClipboard();
-        break;
-    }
-  };
-
-  private consumeShortcut(event: KeyboardEvent): void {
-    event.preventDefault();
-    event.stopPropagation();
-  }
-
-  private isEditableTarget(target: EventTarget | null): boolean {
-    const element = target instanceof HTMLElement ? target : null;
-    if (!element || element.closest(".xterm")) {
-      return false;
-    }
-    return Boolean(element.closest("input, textarea, [contenteditable='true']"));
-  }
-
-  private readonly onDocumentContextMenu = (event: MouseEvent): void => {
-    const target = event.target as HTMLElement | null;
-    if (target?.closest(".search-input")) {
-      return;
-    }
-    event.preventDefault();
-    if (!target?.closest(".xterm")) {
-      return;
-    }
-    const pane = target.closest<HTMLElement>(".terminal-pane");
-    const tab = pane?.dataset.tabId ? this.tabs.getTab(pane.dataset.tabId) : undefined;
-    if (tab && tab.id === this.tabs.activeTabId) {
-      if (tab.view.hasSelection()) {
-        void this.clipboard.copySelection();
-      } else if (tab.state !== "exited") {
-        void this.clipboard.pasteClipboard();
-      }
-    }
-  };
 
   private readonly onBeforeUnload = (): void => {
     this.destroy();
@@ -335,38 +258,6 @@ export class App {
     } catch (error) {
       this.toasts.show(errorMessage(error));
     }
-  }
-
-  // ---------------------------------------------------------------------------
-  // Window controls and cleanup
-  // ---------------------------------------------------------------------------
-
-  private async closeWindow(): Promise<void> {
-    try {
-      await this.win.close();
-    } catch (error) {
-      this.toasts.show(`Could not close the window: ${errorMessage(error)}`);
-    }
-  }
-
-  private runWindowAction(action: Promise<void>): void {
-    void action.catch((error: unknown) => {
-      this.toasts.show(`Window action failed: ${errorMessage(error)}`);
-    });
-  }
-
-  private async refreshMaximizedState(): Promise<void> {
-    let maximized = false;
-    try {
-      maximized = await this.win.isMaximized();
-    } catch {
-      return;
-    }
-    this.el.shell.classList.toggle("is-maximized", maximized);
-    this.el.maxBtn.innerHTML = iconHtml("icon icon-12", maximized ? icons.restore : icons.maximize);
-    const label = maximized ? "Restore" : "Maximize";
-    this.el.maxBtn.setAttribute("aria-label", label);
-    this.el.maxBtn.title = label;
   }
 
   private destroy(): void {
@@ -386,9 +277,10 @@ export class App {
     }
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
-    window.removeEventListener("keydown", this.onGlobalKeyDown, true);
-    document.removeEventListener("contextmenu", this.onDocumentContextMenu);
     window.removeEventListener("beforeunload", this.onBeforeUnload);
+    this.contextMenu.destroy();
+    this.shortcuts.destroy();
+    this.chrome.destroy();
     this.menu.destroy();
     this.search.destroy();
     this.tabStrip.destroy();

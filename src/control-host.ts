@@ -3,9 +3,9 @@ import type {
   ControlHost,
   ControlMenuTarget,
   ControlSearchTarget,
-  ControlTabInfo,
 } from "./control-bridge";
 import { findShell } from "./shell-meta";
+import { controlTabSnapshots, terminalTextSnapshot } from "./tab-snapshots";
 import type { TabManager } from "./tabs";
 
 /** Tab operations the control host needs from the tab manager. */
@@ -13,13 +13,12 @@ export type ControlTabSource = Pick<
   TabManager,
   | "activeTabId"
   | "lastShell"
-  | "controlTabs"
+  | "allTabs"
   | "defaultLaunch"
   | "openTab"
   | "closeTab"
   | "activateTab"
   | "getTab"
-  | "terminalText"
   | "sendText"
   | "activeSelection"
 >;
@@ -42,7 +41,7 @@ export function createControlHost(sources: ControlHostSources): ControlHost {
     shells: () => sources.shells(),
     activeTabId: () => sources.tabs.activeTabId,
     lastShell: () => sources.tabs.lastShell,
-    tabs: (): ControlTabInfo[] => sources.tabs.controlTabs(),
+    tabs: () => controlTabSnapshots(sources.tabs.allTabs(), sources.tabs.activeTabId),
     defaultLaunch: () => sources.tabs.defaultLaunch(),
     hasShell: (launch) => Boolean(findShell(sources.shells(), launch)),
     openTab: (launch, updateLastShell) => sources.tabs.openTab(launch, updateLastShell),
@@ -55,7 +54,7 @@ export function createControlHost(sources: ControlHostSources): ControlHost {
       if (!tab) {
         throw new Error(`Tab not found: ${tabId}`);
       }
-      return sources.tabs.terminalText(tab, maxLines);
+      return terminalTextSnapshot(tab, maxLines);
     },
     sendText: (tabId, text, appendNewline) => {
       const tab = sources.tabs.getTab(tabId);

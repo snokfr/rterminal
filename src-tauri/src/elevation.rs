@@ -31,9 +31,10 @@ mod win {
     const SECURITY_BUILTIN_DOMAIN_RID: u32 = 0x0000_0020;
     const DOMAIN_ALIAS_RID_ADMINS: u32 = 0x0000_0220;
 
-    const LAUNCH_FAILED_MESSAGE: &str = "The new non-elevated window could not start.";
+    const LAUNCH_FAILED_MESSAGE: &str =
+        "The new window without administrator rights could not start.";
     const LAUNCH_TIMEOUT_MESSAGE: &str =
-        "The new non-elevated window did not report that it started in time.";
+        "The new window without administrator rights did not report that it started in time.";
     const LAUNCH_READY_TIMEOUT_MS: u32 = 30_000;
 
     fn wide_null(value: &OsStr) -> Vec<u16> {
@@ -85,7 +86,7 @@ mod win {
     /// token. This is the source of truth for the admin badge. It deliberately does not
     /// use `TokenElevation`: `runas /trustlevel:0x20000` can leave TokenElevation set on
     /// some Windows builds while disabling the Administrators group. That token has no
-    /// administrator rights, so the window must show standard mode.
+    /// administrator rights, so the window must show no-admin mode.
     fn token_has_effective_admin(token: HANDLE) -> bool {
         unsafe {
             let mut admins_sid = ptr::null_mut();
@@ -195,7 +196,8 @@ mod win {
         ));
         if !ready_event.is_valid() || !failed_event.is_valid() {
             return Err(
-                "Could not prepare the launch check for the non-elevated window.".to_string(),
+                "Could not prepare the launch check for the window without administrator rights."
+                    .to_string(),
             );
         }
 
@@ -216,14 +218,18 @@ mod win {
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
             .status()
-            .map_err(|e| format!("Could not run runas.exe to open a non-elevated window: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "Could not run runas.exe to open a window without administrator rights: {e}"
+                )
+            })?;
         if !status.success() {
             let code = status
                 .code()
                 .map(|value| value.to_string())
                 .unwrap_or_else(|| "unknown".to_string());
             return Err(format!(
-                "runas.exe could not open a non-elevated window (exit code {code})."
+                "runas.exe could not open a window without administrator rights (exit code {code})."
             ));
         }
 
@@ -269,13 +275,13 @@ mod win {
     }
 }
 
-/// Launch a new non-elevated rterminal window for the selected shell.
+/// Launch a new rterminal window without administrator rights for the selected shell.
 ///
-/// Uses `runas.exe /trustlevel:0x20000` so Windows creates the child with a
-/// restricted standard-user token. The current process is never modified.
+/// Uses `runas.exe /trustlevel:0x20000` so Windows removes administrator rights
+/// from the child without a password prompt. The current process is never modified.
 pub fn deelevate_to_standard(shell_id: &str, wsl_distro: Option<&str>) -> Result<(), String> {
     if !is_elevated() {
-        return Err("This window is already running as a standard user.".to_string());
+        return Err("This window already runs without administrator rights.".to_string());
     }
     let parameters = launch::build_standard_param_string(shell_id, wsl_distro)?;
     // Validate that the requested shell exists before starting another window.
@@ -289,7 +295,10 @@ pub fn deelevate_to_standard(shell_id: &str, wsl_distro: Option<&str>) -> Result
     #[cfg(not(windows))]
     {
         let _ = (&executable, &parameters);
-        Err("Non-elevated launch is only available on Windows.".to_string())
+        Err(
+            "Opening a window without administrator rights is only available on Windows."
+                .to_string(),
+        )
     }
 }
 

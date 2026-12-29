@@ -30,7 +30,7 @@ struct BootstrapInfo {
 }
 
 /// Parse launch arguments for the initial shell. `--elevated` is only honored when
-/// Windows reports that this process token is actually elevated. A standard-user
+/// Windows reports that this process token is actually elevated. A non-admin
 /// relaunch (`runas /trustlevel:0x20000`) passes `--shell=` without `--elevated`.
 fn parse_launch_request(args: &[String], actually_elevated: bool) -> Option<ShellLaunch> {
     let mut elevated_flag = false;
@@ -174,7 +174,7 @@ async fn deelevate_shell(shell_id: String, wsl_distro: Option<String>) -> Result
         elevation::deelevate_to_standard(&shell_id, wsl_distro.as_deref())
     })
     .await
-    .map_err(|e| format!("Could not start the non-elevated window: {e}"))?
+    .map_err(|e| format!("Could not start the window without administrator rights: {e}"))?
 }
 
 #[tauri::command]

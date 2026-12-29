@@ -1,12 +1,12 @@
 import type { ISearchResultChangeEvent } from "@xterm/addon-search";
 import { api, decodeBase64, errorMessage } from "./api";
 import type { ExitPayload, OutputPayload, ShellInfo, ShellLaunch } from "./api";
-import type { ControlTabInfo } from "./control-bridge";
 import { defaultLaunch, findShell, launchForShell, titleForShell } from "./shell-meta";
+import { resizeSession, writeSessionInput } from "./session-io";
 import { PendingInputBuffer } from "./tab-input";
-import { controlTabSnapshots, terminalTextSnapshot } from "./tab-snapshots";
 import type { TabStrip, TabStripItem } from "./tab-strip";
-import { TerminalView } from "./terminal";
+import { mountTabView } from "./tab-view";
+import type { TerminalView } from "./terminal";
 import { controlText } from "./ui";
 
 const RESIZE_DEBOUNCE_MS = 24;
@@ -90,6 +90,11 @@ export class TabManager {
     return this.tabById.get(id);
   }
 
+  /** Current tabs in strip order (read-only view for snapshots). */
+  allTabs(): readonly Tab[] {
+    return this.tabs;
+  }
+
   defaultLaunch(): ShellLaunch | null {
     return defaultLaunch(this.host.shells());
   }
@@ -124,14 +129,6 @@ export class TabManager {
     }
 
     const id = `tab-${crypto.randomUUID()}`;
-    const pane = document.createElement("div");
-    pane.className = "terminal-pane";
-    pane.dataset.tabId = id;
-    const hostEl = document.createElement("div");
-    hostEl.className = "terminal-host";
-    pane.appendChild(hostEl);
-    this.terminals.appendChild(pane);
-
     const tab: Tab = {
       id,
       title: titleForShell(shell),
@@ -142,7 +139,7 @@ export class TabManager {
       wslDistro: shell.wslDistro,
       shell,
       launch: launchForShell(shell),
-      pane,
+      pane: null as unknown as HTMLDivElement,
       view: null as unknown as TerminalView,
       sentCols: 0,
       sentRows: 0,
@@ -150,37 +147,30 @@ export class TabManager {
       resizeTimer: 0,
     };
 
-    this.tabs.push(tab);
-    this.tabById.set(id, tab);
-    this.activeId = id;
-    for (const candidate of this.tabs) {
-      candidate.pane.classList.toggle("is-active", candidate.id === id);
-    }
-
     try {
-      tab.view = new TerminalView(hostEl, {
+      const mounted = mountTabView(this.terminals, id, {
         onData: (data) => this.onTerminalData(tab, data),
         onResize: (cols, rows) => this.onTerminalResize(tab, cols, rows),
         onSearchResults: (event) => this.host.onSearchResults(tab.id, event),
         onOpenLink: (uri) => this.host.onOpenLink(uri),
       });
+      tab.pane = mounted.pane;
+      tab.view = mounted.view;
     } catch (error) {
-      const index = this.tabs.indexOf(tab);
-      if (index >= 0) {
-        this.tabs.splice(index, 1);
-      }
-      this.tabById.delete(id);
-      pane.remove();
-      const fallback = this.tabs[Math.max(0, index - 1)];
-      this.activeId = fallback?.id ?? null;
+      const fallback = this.activeTab();
       if (fallback) {
-        fallback.pane.classList.add("is-active");
         fallback.view.fit();
         fallback.view.focus();
       }
-      this.renderStrip();
       this.host.showToast(`Could not open the terminal: ${errorMessage(error)}`);
       return false;
+    }
+
+    this.tabs.push(tab);
+    this.tabById.set(id, tab);
+    this.activeId = id;
+    for (const candidate of this.tabs) {
+      candidate.pane.classList.toggle("is-active", candidate.id === id);
     }
 
     // The pane is already visible and active, so fit gives real initial dimensions.
@@ -373,16 +363,6 @@ export class TabManager {
     return { buffered: false, chars: payload.length };
   }
 
-  /** Last `maxLines` lines of the terminal buffer with cursor metadata. */
-  terminalText(tab: Tab, maxLines: number): Record<string, unknown> {
-    return terminalTextSnapshot(tab, maxLines);
-  }
-
-  /** Tab snapshots for the control API state action. */
-  controlTabs(): ControlTabInfo[] {
-    return controlTabSnapshots(this.tabs, this.activeId);
-  }
-
   activeSelection(): string {
     return this.activeTab()?.view.getSelection() ?? "";
   }
@@ -432,18 +412,15 @@ export class TabManager {
   }
 
   private writeToSession(tab: Tab, data: string): void {
-    if (!data || tab.state !== "running") {
+    if (tab.state !== "running") {
       return;
     }
-    void api.writeSession(tab.id, data).catch((error: unknown) => {
-      if (this.tabById.get(tab.id) !== tab) {
-        return;
-      }
-      const message = errorMessage(error);
-      if (!this.isBenignSessionError(message)) {
-        this.host.showToast(`Could not send input to the shell: ${message}`);
-      }
-    });
+    writeSessionInput(
+      tab.id,
+      data,
+      () => this.tabById.get(tab.id) === tab,
+      (message) => this.host.showToast(message),
+    );
   }
 
   private onTerminalResize(tab: Tab, cols: number, rows: number): void {
@@ -469,16 +446,6 @@ export class TabManager {
   private pushResize(tab: Tab, cols: number, rows: number): void {
     tab.sentCols = cols;
     tab.sentRows = rows;
-    void api.resizeSession(tab.id, cols, rows).catch((error: unknown) => {
-      const message = errorMessage(error);
-      if (!this.isBenignSessionError(message)) {
-        console.warn("Terminal resize failed.", message);
-      }
-    });
-  }
-
-  private isBenignSessionError(message: string): boolean {
-    const lower = message.toLowerCase();
-    return lower.includes("session has ended") || lower.includes("session not found");
+    resizeSession(tab.id, cols, rows);
   }
 }

@@ -4,7 +4,7 @@ import type { ControlMenuTarget, ControlSearchTarget, ControlTabInfo } from "./c
 import { createControlHost, type ControlHostSources, type ControlTabSource } from "./control-host";
 import type { ShellLaunch } from "./api";
 import type { Tab } from "./tabs";
-import { testShells } from "./test-fixtures";
+import { cmdShell, testShells } from "./test-fixtures";
 
 const tabInfo: ControlTabInfo = {
   id: "t1",
@@ -24,18 +24,54 @@ const tabInfo: ControlTabInfo = {
   hasSelection: false,
 };
 
+function makeTab(): Tab {
+  return {
+    id: "t1",
+    title: "Command Prompt",
+    state: "running",
+    exitCode: null,
+    shellKind: "cmd",
+    shellDetail: "cmd.exe",
+    wslDistro: null,
+    shell: cmdShell,
+    launch: { shellId: "cmd", wslDistro: null },
+    pane: null,
+    view: {
+      cols: 80,
+      rows: 24,
+      term: {
+        buffer: {
+          active: {
+            length: 1,
+            cursorX: 0,
+            cursorY: 0,
+            viewportY: 0,
+            baseY: 0,
+            getLine: () => ({ translateToString: () => "hello" }),
+          },
+        },
+      },
+      hasSelection: () => false,
+      getSelection: () => "",
+    },
+    sentCols: 80,
+    sentRows: 24,
+    pendingInput: null,
+    resizeTimer: 0,
+  } as unknown as Tab;
+}
+
 function setup() {
-  const tab = { id: "t1" } as Tab;
+  const tab = makeTab();
   const tabs = {
     activeTabId: "t1",
     lastShell: { shellId: "cmd", wslDistro: null } as ShellLaunch | null,
-    controlTabs: vi.fn(() => [tabInfo]),
+    allTabs: vi.fn(() => [tab]),
     defaultLaunch: vi.fn(() => ({ shellId: "powershell", wslDistro: null })),
     openTab: vi.fn(() => true),
     closeTab: vi.fn(async () => undefined),
     activateTab: vi.fn(),
     getTab: vi.fn((id: string) => (id === "t1" ? tab : undefined)),
-    terminalText: vi.fn(() => ({ text: "hello" })),
     sendText: vi.fn(async () => ({ buffered: false, chars: 4 })),
     activeSelection: vi.fn(() => "selected"),
   };
@@ -71,7 +107,7 @@ describe("createControlHost", () => {
     expect(h.host.menu).toBe(h.menu);
   });
 
-  it("forwards tab actions and resolves tab IDs for text operations", async () => {
+  it("forwards tab actions and builds text snapshots by tab ID", async () => {
     const h = setup();
     const launch = { shellId: "cmd", wslDistro: null };
     expect(h.host.openTab(launch, true)).toBe(true);
@@ -82,13 +118,18 @@ describe("createControlHost", () => {
     h.host.activateTab("t1");
     expect(h.tabs.activateTab).toHaveBeenCalledWith("t1", false);
 
-    expect(h.host.terminalText("t1", 10)).toEqual({ text: "hello" });
-    expect(h.tabs.terminalText).toHaveBeenCalledWith({ id: "t1" }, 10);
+    expect(h.host.terminalText("t1", 10)).toMatchObject({
+      tabId: "t1",
+      text: "hello",
+      cols: 80,
+      rows: 24,
+      state: "running",
+    });
     await expect(h.host.sendText("t1", "dir", true)).resolves.toEqual({
       buffered: false,
       chars: 4,
     });
-    expect(h.tabs.sendText).toHaveBeenCalledWith({ id: "t1" }, "dir", true);
+    expect(h.tabs.sendText).toHaveBeenCalledWith(expect.objectContaining({ id: "t1" }), "dir", true);
   });
 
   it("throws a clear tab error for unknown tab IDs", () => {

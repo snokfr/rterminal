@@ -21,7 +21,7 @@ function setup(elevated = false) {
 }
 
 describe("ShellMenu", () => {
-  it("renders standard-user entries and picks a catalog shell", () => {
+  it("renders non-admin entries and picks a catalog shell", () => {
     const h = setup(false);
     h.menu.open();
     expect(h.menu.isOpen()).toBe(true);
@@ -59,7 +59,7 @@ describe("ShellMenu", () => {
     expect(h.onSelectShell).toHaveBeenCalledWith(shells[2], "elevate");
   });
 
-  it("offers runas non-elevated windows when the window is already elevated", () => {
+  it("offers runas no-admin windows when the window is already elevated", () => {
     const h = setup(true);
     h.menu.open();
     const items = h.el.menu.querySelectorAll<HTMLButtonElement>(".menu-item");

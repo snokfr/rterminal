@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "./api";
 import type { TabStrip } from "./tab-strip";
 import { TabManager, type TabManagerHost } from "./tabs";
-import { mockTerminalState, type MockTerminalView } from "./test-terminal";
+import { MockTerminalView, mockTerminalState } from "./test-terminal";
 import { testShells } from "./test-fixtures";
 
 vi.mock("./terminal", async () => {
@@ -51,6 +51,7 @@ async function flush(): Promise<void> {
 }
 
 beforeEach(() => {
+  MockTerminalView.failNext = false;
   mockTerminalState.views.length = 0;
   vi.spyOn(api, "createSession").mockResolvedValue();
   vi.spyOn(api, "writeSession").mockResolvedValue();
@@ -157,6 +158,20 @@ describe("TabManager", () => {
     await expect(h.manager.sendText(tab, "x", false)).rejects.toThrow("exited");
   });
 
+  it("keeps the previous tab active when creating a terminal view fails", async () => {
+    const h = makeManager();
+    h.manager.init({ shellId: "cmd", wslDistro: null });
+    await flush();
+    const firstId = h.manager.activeTabId;
+    MockTerminalView.failNext = true;
+
+    expect(h.manager.openTab({ shellId: "powershell", wslDistro: null }, true)).toBe(false);
+    expect(h.manager.count).toBe(1);
+    expect(h.manager.activeTabId).toBe(firstId);
+    expect(h.toast).toHaveBeenCalledWith("Could not open the terminal: xterm failed");
+    expect(h.terminals.querySelectorAll(".terminal-pane")).toHaveLength(1);
+  });
+
   it("shows a start failure in the terminal and marks the tab exited", async () => {
     vi.mocked(api.createSession).mockRejectedValueOnce(new Error("ConPTY failed"));
     const h = makeManager();
@@ -225,7 +240,7 @@ describe("TabManager", () => {
     await flush();
     h.manager.openTab({ shellId: "wsl", wslDistro: null }, true);
     await flush();
-    const ids = h.manager.controlTabs().map((tab) => tab.id);
+    const ids = h.manager.allTabs().map((tab) => tab.id);
     expect(h.manager.activeTabId).toBe(ids[2]);
 
     h.manager.cycleTab(1);
@@ -267,7 +282,7 @@ describe("TabManager", () => {
     expect(api.resizeSession).toHaveBeenCalledTimes(1);
   });
 
-  it("exposes terminal text and control tab snapshots", async () => {
+  it("returns tabs in order and reads the active selection", async () => {
     const h = makeManager();
     h.manager.init({ shellId: "cmd", wslDistro: null });
     await flush();
@@ -275,45 +290,10 @@ describe("TabManager", () => {
     const view = views()[0];
     view.selection = "wor";
 
+    expect(h.manager.allTabs()).toEqual([tab]);
     expect(h.manager.activeSelection()).toBe("wor");
-    const text = h.manager.terminalText(tab, 1);
-    expect(text).toMatchObject({
-      tabId: tab.id,
-      title: "Command Prompt",
-      state: "running",
-      exitCode: null,
-      cols: 80,
-      rows: 24,
-      totalLines: 2,
-      startLine: 1,
-      cursorX: 3,
-      cursorY: 1,
-      viewportY: 0,
-      baseY: 0,
-      hasSelection: true,
-      selection: "wor",
-      text: "world",
-    });
-    expect(h.manager.terminalText(tab, 10).text).toBe("hello\nworld");
 
-    expect(h.manager.controlTabs()).toEqual([
-      {
-        id: tab.id,
-        title: "Command Prompt",
-        shellId: "cmd",
-        shellKind: "cmd",
-        shellLabel: "Command Prompt",
-        shellDetail: "cmd.exe",
-        wslDistro: null,
-        state: "running",
-        exitCode: null,
-        active: true,
-        cols: 80,
-        rows: 24,
-        sentCols: 80,
-        sentRows: 24,
-        hasSelection: true,
-      },
-    ]);
+    view.selection = "";
+    expect(h.manager.activeSelection()).toBe("");
   });
 });

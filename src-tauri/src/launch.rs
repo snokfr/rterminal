@@ -43,7 +43,7 @@ fn quote_join(args: &[String]) -> String {
         .join(" ")
 }
 
-/// Arguments passed to a standard (non-elevated) rterminal.exe instance.
+/// Arguments passed to a non-admin rterminal.exe instance.
 pub fn build_standard_args(
     shell_id: &str,
     wsl_distro: Option<&str>,

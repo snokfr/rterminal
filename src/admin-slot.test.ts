@@ -9,7 +9,7 @@ function setup(): HTMLElement {
 }
 
 describe("renderAdminSlot", () => {
-  it("shows the Administrator badge and a Standard button when elevated", () => {
+  it("shows the Administrator badge and a No admin button when elevated", () => {
     const container = setup();
     renderAdminSlot(container, true, shells, { shellId: "cmd", wslDistro: null });
     const badge = container.querySelector<HTMLElement>(".admin-badge");
@@ -29,7 +29,7 @@ describe("renderAdminSlot", () => {
     expect(standard?.querySelector(".icon")).not.toBeNull();
   });
 
-  it("names the active WSL distro on the Standard button", () => {
+  it("names the active WSL distro on the No admin button", () => {
     const container = setup();
     renderAdminSlot(container, true, shells, { shellId: "wsl", wslDistro: "Ubuntu" });
     expect(container.querySelector<HTMLButtonElement>("#standard-btn")?.title).toBe(
@@ -37,7 +37,7 @@ describe("renderAdminSlot", () => {
     );
   });
 
-  it("shows the Admin button for a standard user with the active shell title", () => {
+  it("shows the Admin button for a window without admin rights", () => {
     const container = setup();
     renderAdminSlot(container, false, shells, { shellId: "cmd", wslDistro: null });
     const button = container.querySelector<HTMLButtonElement>("#admin-btn");

@@ -16,6 +16,7 @@ export interface MockTerminalCalls {
 
 /** Shared stand-in for TerminalView in jsdom tests of the tab manager and app shell. */
 export class MockTerminalView {
+  static failNext = false;
   cols = 80;
   rows = 24;
   selection = "";
@@ -49,6 +50,10 @@ export class MockTerminalView {
   };
 
   constructor(_host: HTMLElement, callbacks: MockTerminalCallbacks) {
+    if (MockTerminalView.failNext) {
+      MockTerminalView.failNext = false;
+      throw new Error("xterm failed");
+    }
     this.callbacks = callbacks;
     mockTerminalState.views.push(this);
   }
