@@ -113,7 +113,8 @@ Output flow: reader thread → batcher → base64 `pty://output` `{ id, data }`.
 - [x] Final release build: `npx tauri build` exit 0; NSIS 2.26 MiB, MSI 3.29 MiB; copied to `releases/v0.1.0/`; `sha256sum -c` passes (`rterminal.exe` `f529bbbe…c813b5ac`, NSIS `a9179f37…f6dbe4f9`, MSI `0ce1530f…fd6aa931`).
 - [x] Installer final checks: NSIS installed `%LOCALAPPDATA%\rterminal` (`rterminal.exe`, `uninstall.exe`), HKCU uninstall entry, Start Menu shortcut; `/S` uninstall exit 0, all removed, `control` stayed. MSI installed same folder (`rterminal.exe`, `Uninstall rterminal.lnk`), HKLM entry `{0E560076-AE1A-4848-8F4C-92B3D11CF032}`, Start Menu folder, Public Desktop shortcut; `/qn` uninstall exit 0, all removed, `control` stayed.
 - [x] Final release live checks: no-admin parent High `0x3000`, child Medium `0x2000`, `elevated: false`, one running `cmd` tab, toast in 4.46 s; failed start failed-only in 1.98 s (exit 1); HTTP link click in medium child opened Chrome; WSL stub tab test passed.
-- [ ] Remaining: GitHub push/tag/release asset update and final audit (record scores here).
+- [x] GitHub publication: commit `3bdd22d` pushed to `main`; annotated tag `v0.1.0` moved to it and force-pushed; release assets uploaded (`--clobber`) and re-downloaded checksums match `SHA256SUMS.txt`; release notes updated; GitHub reports license `MIT`.
+- [ ] Remaining: final audit (record scores here).
 
 ## 9. Troubleshooting Lessons
 
