@@ -24,8 +24,8 @@ The v0.1.0 release includes:
 | File | Description |
 | --- | --- |
 | `rterminal.exe` | Standalone Windows x64 executable |
-| `rterminal_0.1.0_x64-setup.exe` | NSIS installer (per-user) |
-| `rterminal_0.1.0_x64_en-US.msi` | MSI installer |
+| `rterminal_0.1.0_x64-setup.exe` | NSIS installer (per-user, no administrator rights) |
+| `rterminal_0.1.0_x64_en-US.msi` | MSI installer (per-machine, administrator rights required) |
 | `SHA256SUMS.txt` | SHA-256 checksums |
 
 The project is released under the [MIT License](LICENSE).
@@ -39,19 +39,26 @@ cd releases/v0.1.0
 sha256sum -c SHA256SUMS.txt
 ```
 
+Choose one installer:
+
+- `rterminal_0.1.0_x64-setup.exe` (NSIS) installs for the current user to `%LOCALAPPDATA%\rterminal` and does not need administrator rights. The wizard offers to create a desktop shortcut and to run the app at the end. A silent install adds a Start Menu shortcut.
+- `rterminal_0.1.0_x64_en-US.msi` (MSI) installs for all users to `%ProgramFiles%\rterminal` and needs administrator rights. With UAC on, Windows shows the UAC prompt. With UAC off, start the MSI from an elevated prompt or with **Run as administrator**. Silent mode also needs an elevated prompt. The install adds a Start Menu shortcut, a Public Desktop shortcut, an `Uninstall rterminal` shortcut, an HKLM uninstall entry, and `HKLM\Software\rterminal\rterminal\InstallDir`.
+
 Silent install and uninstall commands:
 
 ```bash
-# NSIS (installs to %LOCALAPPDATA%\rterminal)
+# NSIS (no administrator rights; installs to %LOCALAPPDATA%\rterminal)
 rterminal_0.1.0_x64-setup.exe /S
 "$LOCALAPPDATA\rterminal\uninstall.exe" /S
 
-# MSI (also installs to %LOCALAPPDATA%\rterminal)
+# MSI (elevated prompt required; installs to %ProgramFiles%\rterminal)
 msiexec /i rterminal_0.1.0_x64_en-US.msi /qn /norestart
 msiexec /x rterminal_0.1.0_x64_en-US.msi /qn /norestart
 ```
 
-Both final installers were installed and uninstalled silently on the build machine. The installed files, Start Menu and desktop shortcuts, and uninstall registry entries were removed, while the user data folder `%LOCALAPPDATA%\rterminal\control` stayed in place.
+The final packages passed 35 automated checks on the build machine: silent NSIS install and uninstall from a non-admin token, silent MSI install and uninstall from an elevated administrator token, checksums, installed files, shortcuts and uninstall entries, and launch of each installed `rterminal.exe` through the control API (`elevated: false`, one running `cmd` tab, clean close). The MSI-installed `rterminal.exe` hash matches the payload extracted from the MSI. Uninstall removed the program files, shortcuts, and uninstall entries for both packages and kept `%LOCALAPPDATA%\rterminal\control`.
+
+The interactive wizard install and uninstall also passed for both packages. Each wizard shows the MIT License. The NSIS wizard installs to `%LOCALAPPDATA%\rterminal`; its uninstaller keeps user data unless `Delete the application data` is selected. The MSI wizard installs to `C:\Program Files\rterminal\` when it runs with administrator rights.
 
 ## Keyboard shortcuts
 
@@ -120,5 +127,6 @@ See [`AGENT.md`](AGENT.md) for endpoints, security details, and architecture.
 - Builds are unsigned.
 - A real UAC approve/cancel prompt was not exercised on the build machine because UAC is disabled there (`EnableLUA=0`). The cancel-error mapping is unit tested.
 - WSL is not installed on the build machine, so a real WSL distribution launch was not exercised. WSL discovery and command resolution are unit tested, and a live stub `wsl.exe` test on the final release verified the `wsl:TestDistro` tab launch and PTY input/output.
-- Silent NSIS and MSI install/uninstall were verified; interactive installer pages and installation with UAC enabled were not.
+- The MSI is per-machine and needs administrator rights. It was verified with an elevated administrator token. Launching it without administrator rights fails with Windows Installer error 2503 on the build machine because UAC is off (`EnableLUA=0`). Use the NSIS setup or an elevated prompt (`Run as administrator`) for the MSI.
+- The NSIS uninstaller leaves the `HKCU\Software\rterminal\rterminal` key (install path and language value) behind. It removes the program, shortcuts, and uninstall entry.
 - No settings screen, saved preferences, or auto-update.
