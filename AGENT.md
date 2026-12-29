@@ -205,6 +205,7 @@ Confirmed scope (from the product owner):
 - [x] Release publication files: `releases/` index and `releases/v0.1.0/` with binaries, notes, and checksums; public GitHub repository `snokfr/rterminal`, tag `v0.1.0`, and GitHub release with binaries and source.
 - [x] Fourth audit at user request (after release): SPEC 8, DESIGN 7, CORRECTNESS 8, QUALITY 8. Fixed design and wording findings: split app wiring into `global-shortcuts.ts`, `context-menu.ts`, and `window-chrome.ts`; split tab view mounting into `tab-view.ts` and PTY I/O into `session-io.ts`; removed thin `TabManager.terminalText`/`controlTabs` wrappers; unified "without administrator rights" error wording in Rust and docs; added controller and session tests (120 frontend tests in 22 files).
 - [x] Final release rebuilt and live-checked: ready handshake (2.29 s), failed-start handshake (2.2 s, failed event only), and clean close exit 0; release files and checksums regenerated and published to GitHub.
+- [x] Fifth audit after final publication: SPEC 8, DESIGN 8, CORRECTNESS 8, QUALITY 8. Auditor verified tests, fmt, clippy, release checksums, tag/asset state, and live ready/failed handshakes (2.14 s ready; 0.79 s failed event only). No further code pass is needed for the 8/10 floor. Remaining work is a license decision and validation on a UAC-enabled/installed machine.
 - [ ] Remaining manual checks: real UAC approve/cancel prompt (UAC is disabled on this PC, `EnableLUA=0`), true UAC split-token non-admin process, full installer installation, and live WSL launch.
 
 ## 7. Troubleshooting Lessons
