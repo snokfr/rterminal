@@ -1,0 +1,3 @@
+f5f78abe4bcb6d55acb07e9a34ef99e48305f9280f3cdb0921384eb8fe9c482e *rterminal.exe
+bb9f9303b71910ed0f10c564282b12f51c0c8e88595a443bbaaf365390e51a6e *rterminal_0.1.0_x64-setup.exe
+e54a10ac9e22162b621abecbd19640ca04ea697ceb9ad008d69d98c21015bc6b *rterminal_0.1.0_x64_en-US.msi
